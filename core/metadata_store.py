@@ -82,8 +82,14 @@ class SQLiteMetadataStore:
             if column not in existing:
                 cursor.execute(f"ALTER TABLE query_history ADD COLUMN {definition}")
 
-    def save_dataset_metadata(self, table_name: str, display_name: str, meta: Dict[str, Any]):
-        """Persists or updates dataset metadata in SQLite."""
+    def save_dataset_metadata(self, table_name: str, display_name: str, meta: Dict[str, Any],
+                               strict: bool = False):
+        """Persists or updates dataset metadata in SQLite.
+
+        ``strict`` re-raises a failed write instead of logging it. The
+        publish of a dataset needs that: a metadata write that did not happen
+        must not be reported as a success.
+        """
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
@@ -103,6 +109,18 @@ class SQLiteMetadataStore:
                 conn.commit()
         except Exception as e:
             logger.error(f"Failed to save metadata in SQLite for table '{table_name}': {e}")
+            if strict:
+                raise
+
+    def delete_dataset_metadata(self, table_name: str):
+        """Removes the catalog entry of a table that is not published."""
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("DELETE FROM dataset_catalog WHERE table_name = ?", (table_name,))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to delete metadata in SQLite for table '{table_name}': {e}")
 
     def log_query_execution(
         self,

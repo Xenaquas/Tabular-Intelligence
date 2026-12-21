@@ -9,9 +9,10 @@ Base: `codex/ti-02a-integrity` at `3d9e188` (TI-02A draft PR #3), which stacks o
 
 In: CSV/XLSX/XLS upload validation and error surfacing, content-identity
 replacement, upload review (replacement, invalid format, rollback, sanitized
-output), bounded fetch at the database boundary, result completeness (returned
-rows versus total rows) in the UI, in the agent summary and in the audit log,
-chart provenance, and the missing-discount ingestion crash.
+output), bounded fetch at the database boundary, type-preserving bounded reads,
+result completeness (returned rows versus total rows) in the UI, in the agent
+summary and in the audit log, chart provenance, the atomic publish of an uploaded
+dataset, and the missing-discount ingestion crash.
 
 Out: SQL execution policy (TI-03), session isolation (TI-04), header
 normalization, real `.xls` fixture coverage, Oracle work, and any provider or
@@ -205,20 +206,105 @@ Remaining strict expected failures: unrestricted DDL (TI-03), process-global
 session state (TI-04) and the 5,000-row truncation (still open in Phase 0C).
 None of the three was silenced, loosened to a non-strict xfail, or skipped.
 
+## Three data-correctness regressions
+
+A second review round reported three high-severity failures on the head
+`8d1b84f`. The attached review file and the attached regression probes were
+not reachable from the cloud environment, so the three defects were reproduced
+from their descriptions with equivalent probes, in a disposable clean copy of
+the head, before anything was changed.
+
+| Defect | Reproduced on `8d1b84f` | Fix |
+|---|---|---|
+| A nullable `BIGINT` lost precision at the bounded conversion: `9007199254740993` became `9007199254740992`, and a nullable `UBIGINT` became a float | yes, 2 of 2 probes failed | type-preserving bounded read |
+| An explicit chart query that did not return the requested axes silently plotted the previous result set under the new title | yes, the probe found a chart that was emitted from rows of another query | strict axes, explicit data source |
+| A failed upload replaced the live table and then dropped it, so the previous dataset was lost | yes, the table of the previous dataset did not exist any more | staged, atomic publish |
+
+### Type-preserving bounded read
+
+The bounded read no longer builds a frame from Python objects and lets pandas
+infer the types. It reads one Arrow batch of `limit + 1` rows and keeps the
+DuckDB types:
+
+| DuckDB type | pandas dtype | exact |
+|---|---|---|
+| `BIGINT` / `INTEGER` without nulls | `int64` | yes |
+| `BIGINT` with nulls | `Int64` | yes, no float widening |
+| `UBIGINT` without nulls | `uint64` | yes |
+| `UBIGINT` with nulls | `UInt64` | yes |
+| `HUGEINT` | `object` (Python integers) | yes |
+| `DECIMAL(p,s)` | `object` (exact decimals) | yes |
+| `TIMESTAMP` | `datetime64[us]` | yes |
+| `TIMESTAMP_NS` | `datetime64[ns]` | yes, nanoseconds kept |
+| `DOUBLE`, `VARCHAR`, `BOOLEAN`, `DATE` | unchanged | yes |
+
+The retrieval limit is unchanged and still enforced at the boundary: the
+reader is asked for one batch of `limit + 1` rows, so an overflow is detected
+without materializing the rest of the result. The sample rows and the schema
+samples that the interface shows use the same conversion.
+
+### Strict chart axes and an explicit data source
+
+The chart now has a `data_source` argument:
+
+| `data_source` | Rows plotted |
+|---|---|
+| `auto` (default) | the chart query, or a 2,000-row sample of the table |
+| `last_result` | the previous query result of this session, and the message says so |
+
+A chart never falls back to the previous result set on its own. A table that
+does not exist is an error that names the `last_result` mode. When the rows
+do not contain the requested axes, the chart is not created and the message
+names the columns that are available. The case-insensitive axis match still
+works.
+
+### Staged, atomic publish
+
+An upload is staged first and published only when every step succeeded:
+
+1. the table is registered under a staging name, with no catalog entry;
+2. the semantic index is built, but not installed;
+3. the publish replaces the live table and writes the metadata inside one
+   transaction, and the session state and the fingerprint are set afterwards.
+
+A failure during registration, during the index build or during the metadata
+write rolls the transaction back, so the live table keeps its name and its
+rows, the previous metadata is untouched, the previous fingerprint and the
+previous semantic index stay active, only the staged artifacts are removed,
+and a retry works. A same-name replacement and a different-name replacement
+are both covered.
+
+### Mutation control
+
+The new regression tests were run against the pre-fix head `8d1b84f` in the
+disposable copy: 15 of them fail there and pass on the fixed tree - 5 type
+tests, 7 chart tests and 3 upload atomicity tests. They are not assertions
+that would pass either way.
+
+## Recheck of the resource questions
+
+| Question | Result | Where it goes |
+|---|---|---|
+| Resource budget | The retrieval limit is still enforced at the boundary, and the complete-column budget still raises `ResourceBudgetExceeded`. The typed read keeps the same bound. | done |
+| Workbook expansion | A workbook is bounded by its *compressed* size only. A synthetic compressible workbook of 2.9 MB expanded to 70.8 MB in memory (24x), so a 15 MB upload can expand to roughly 364 MiB. The service checks the compressed size, not the expanded one. | separate task |
+| Enforced cancellation | The 30 s query budget is still measured after the read returns, so a long query is not cancelled. DuckDB 1.5.6 has no statement timeout setting, but `DuckDBPyConnection.interrupt()` exists, so a watchdog could cancel a query that overruns. | separate task |
+| Whole-tool cost | The correlation matrix runs one aggregate per pair: 45 pairs over 100,000 rows took 0.43 s, 190 pairs took 1.48 s. The cost of a single tool call grows with the square of the number of numeric columns and is not capped. | separate task |
+
 ## Test evidence
 
 Linux, Python 3.12.16, dependencies installed from the committed `uv.lock`.
 
 | Command | Result | Exit |
 |---|---|---|
-| `pytest -q` on this branch | 145 passed, 2 skipped, 3 xfailed | 0 |
+| `pytest -q` on this branch | 173 passed, 2 skipped, 3 xfailed | 0 |
 | `pytest -q` on base `3d9e188` | 47 passed, 2 skipped, 4 xfailed | 0 |
 | `pytest --runxfail tests/offline/test_known_limitations.py` | 3 failed | 1 |
 | `python scripts/check_baseline.py` | 48 sources compiled, 41 modules imported, sockets blocked | 0 |
 
-New coverage: 25 upload-service tests, 10 upload-review tests, 10 Streamlit
-AppTest upload tests, 11 chart-provenance tests, 9 resource-bound tests, 3
-bounded-memory tests, 18 completeness tests and 10 statistics-value tests.
+New coverage: 25 upload-service tests, 10 upload-review tests, 18 Streamlit
+AppTest upload tests (8 of them about the atomic publish), 19 chart-provenance tests,
+12 type-preservation tests, 9 resource-bound tests, 3 bounded-memory tests, 18
+completeness tests and 10 statistics-value tests.
 
 The AppTest file lifts the socket guard for the duration of the test because
 AppTest needs a local socket pair for its event loop. Every HTTP call and every
@@ -248,7 +334,18 @@ is reachable from those tests.
   reported growth isolates the read but is not a per-object measurement.
 - Real model behavior is not tested: the offline suite mocks the model, and no
   paid provider call was made.
-- SQL policy, session isolation and Oracle work are untouched.
+- SQL policy, session isolation and Oracle work are untouched. The three strict
+  expected failures stay strict; none was silenced, loosened to a non-strict
+  xfail or skipped.
+- A workbook upload is bounded by its compressed size only. A compressible
+  synthetic workbook expanded 24x in memory, so the 15 MB limit does not bound
+  the memory a workbook needs. The expanded size is not checked. Separate task.
+- The 30 s query budget is measured after the read returns, so an overrunning
+  query is not cancelled. DuckDB has no statement timeout in this version, but
+  the connection can be interrupted. Separate task.
+- The cost of one statistics tool call is not capped: the correlation matrix runs
+  one aggregate per pair, so it grows with the square of the number of numeric
+  columns. Separate task.
 
 ## Rollback
 

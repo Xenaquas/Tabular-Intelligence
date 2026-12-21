@@ -1,12 +1,12 @@
-"""Chart provenance and honesty about sampled data (TI-05).
+"""Chart provenance, honest axes and an explicit data source (TI-05).
 
-A chart that plots a sample must never claim to show the whole table, and a
-size that could not be measured must stay unknown instead of being guessed.
-Every check below asserts a negative case as well: a chart over a table that
-fits inside the sample must stay free of any incompleteness wording.
+A chart plots the rows of the source that was asked for. A missing axis is an
+error, never a reason to plot other rows under the requested title, and the
+previous result set is only used when the caller asks for it explicitly.
 """
 
 import pandas as pd
+import pytest
 
 from core.tools.artifact_store import ArtifactStore
 from core.tools.sql_tools import execute_duckdb_sql
@@ -23,6 +23,139 @@ def register_table(engine, name, rows):
 def store_meta(store):
     """Returns the completeness metadata published by the last chart."""
     return store.get_all()["last_result_meta"]
+
+
+def test_an_explicit_query_without_the_requested_axes_creates_no_chart(engine):
+    """The rows of another query are never plotted under the requested title."""
+    register_table(engine, "prior_table", 5)
+    execute_duckdb_sql("SELECT * FROM prior_table")
+    engine.register_dataframe(pd.DataFrame({"other": range(5)}), "other_table")
+
+    message = generate_plotly_chart(
+        "line", "explicit", "other_table", "x", "y",
+        sql_query="SELECT other FROM other_table",
+    )
+
+    assert "No chart was created" in message
+    assert "x" in message and "y" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
+
+
+def test_an_explicit_query_with_the_requested_axes_creates_the_chart(engine):
+    """The positive case: the query returns the axes, the chart is built."""
+    register_table(engine, "other_table", 5)
+
+    message = generate_plotly_chart(
+        "line", "explicit", "other_table", "x", "y",
+        sql_query="SELECT x, y FROM other_table",
+    )
+
+    assert "Generated" in message
+    assert "The rows come from the chart query" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is not None
+
+
+def test_a_missing_axis_is_reported_with_the_available_columns(engine):
+    """The error names the columns that the source does have."""
+    register_table(engine, "other_table", 5)
+
+    message = generate_plotly_chart(
+        "line", "explicit", "other_table", "x", "revenue",
+        sql_query="SELECT x, y FROM other_table",
+    )
+
+    assert "revenue" in message
+    assert "Available columns" in message
+    assert "No chart was created" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
+
+
+def test_an_axis_is_matched_case_insensitively(engine):
+    """A column named with a different case is still the requested axis."""
+    register_table(engine, "other_table", 5)
+
+    message = generate_plotly_chart(
+        "line", "explicit", "other_table", "X", "Y",
+        sql_query="SELECT x, y FROM other_table",
+    )
+
+    assert "Generated" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is not None
+
+
+def test_a_failing_chart_query_creates_no_chart(engine):
+    """A query that fails is reported as a failure."""
+    register_table(engine, "other_table", 5)
+
+    message = generate_plotly_chart(
+        "line", "explicit", "other_table", "x", "y",
+        sql_query="SELECT x FROM table_that_does_not_exist",
+    )
+
+    assert "Error executing chart SQL query" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
+
+
+def test_a_missing_table_is_an_error_and_does_not_use_the_previous_result(engine):
+    """A table that does not exist is an error, not a reason to reuse rows."""
+    register_table(engine, "prior_table", 5)
+    execute_duckdb_sql("SELECT * FROM prior_table")
+
+    message = generate_plotly_chart("line", "missing", "table_that_does_not_exist", "x", "y")
+
+    assert "does not exist" in message
+    assert "last_result" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
+
+
+def test_the_last_result_mode_plots_the_previous_rows_and_says_so(engine):
+    """The explicit last-result mode states where its rows came from."""
+    store = ArtifactStore.get_instance()
+    store.set_sql(
+        "SELECT x, y FROM some_table",
+        pd.DataFrame({"x": range(10), "y": range(10)}),
+        result_meta={
+            "returned_rows": 10,
+            "total_rows": None,
+            "truncated": True,
+            "row_limit": 5000,
+            "is_complete": False,
+        },
+    )
+
+    message = generate_plotly_chart(
+        "line", "fallback", "table_that_does_not_exist", "x", "y",
+        data_source="last_result",
+    )
+
+    assert "previous query result of this session" in message
+    assert "SELECT x, y FROM some_table" in message
+    assert "INCOMPLETE" in message
+    meta = store_meta(store)
+    assert meta["truncated"] is True
+    assert meta["total_rows"] is None
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is not None
+
+
+def test_the_last_result_mode_without_a_previous_result_is_an_error(engine):
+    """There is nothing to plot when no query has run yet."""
+    message = generate_plotly_chart(
+        "line", "fallback", "table_that_does_not_exist", "x", "y",
+        data_source="last_result",
+    )
+
+    assert "no previous query result" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
+
+
+def test_an_unknown_data_source_is_rejected(engine):
+    """A source that does not exist is reported, not guessed."""
+    message = generate_plotly_chart(
+        "line", "unknown", "prior_table", "x", "y", data_source="whatever",
+    )
+
+    assert "Unknown data_source" in message
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
 
 
 def test_chart_over_a_table_larger_than_the_sample_limit_is_marked_incomplete(engine):
@@ -146,27 +279,6 @@ def test_an_empty_table_is_not_filled_with_the_previous_result(engine):
 
     assert "no rows to chart" in message
     assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None
-
-
-def test_the_last_result_fallback_keeps_the_provenance_of_the_displayed_rows(engine):
-    """A chart that falls back to the last result carries its completeness."""
-    store = ArtifactStore.get_instance()
-    store.set_sql(
-        "SELECT x, y FROM some_table",
-        pd.DataFrame({"x": range(10), "y": range(10)}),
-        result_meta={
-            "returned_rows": 10,
-            "total_rows": None,
-            "truncated": True,
-            "row_limit": 5000,
-            "is_complete": False,
-        },
-    )
-    message = generate_plotly_chart("line", "fallback", "table_that_does_not_exist", "x", "y")
-    assert "INCOMPLETE" in message
-    meta = store_meta(store)
-    assert meta["truncated"] is True
-    assert meta["total_rows"] is None
 
 
 def test_a_chart_does_not_replace_the_provenance_of_the_displayed_rows(engine):

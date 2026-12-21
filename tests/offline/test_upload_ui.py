@@ -232,3 +232,177 @@ def test_upload_after_switching_back_to_the_benchmark_is_loaded_again(app):
     upload(app, "policies.csv", VALID_CSV)
     assert not app.exception, app.exception
     assert app.session_state["active_table"] == "t_policies"
+
+
+# --- atomic publishing of a dataset ---------------------------------------
+
+
+def staging_tables(app):
+    """Returns the tables that a staged upload left behind."""
+    return [
+        name for name in app.session_state["db_engine"].get_all_tables()
+        if "__staging_" in name
+    ]
+
+
+def test_a_failed_same_name_upload_keeps_the_previous_dataset(app, monkeypatch):
+    """A failed replacement leaves the old rows of the same table intact."""
+    from core.semantic_index import SemanticValueIndex
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_policies"
+    fingerprint_before = app.session_state.get("dataset_fingerprint")
+    index_before = app.session_state.get("semantic_index")
+
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic index failure")
+
+    monkeypatch.setattr(SemanticValueIndex, "build_index_from_dataframe", explode)
+    upload(app, "policies.csv", CHANGED_CSV)
+    assert not app.exception, app.exception
+
+    errors = [element.value for element in app.sidebar.error]
+    assert errors, "the failure was not reported"
+    assert "could not be registered" in errors[0]
+
+    engine = app.session_state["db_engine"]
+    frame, error = engine.execute_sql("SELECT * FROM t_policies")
+    assert error is None, f"the previous dataset is no longer queryable: {error}"
+    assert len(frame) == 2, f"the old rows were destroyed ({len(frame)} rows left)"
+    assert app.session_state["active_table"] == "t_policies"
+    assert app.session_state.get("dataset_fingerprint") == fingerprint_before
+    assert app.session_state.get("semantic_index") is index_before
+    assert staging_tables(app) == []
+
+
+def test_a_failed_upload_of_another_name_keeps_the_active_dataset(app, monkeypatch):
+    """A failure while loading a second dataset leaves the first one active."""
+    from core.semantic_index import SemanticValueIndex
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_policies"
+
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic registration failure")
+
+    monkeypatch.setattr(SemanticValueIndex, "build_index_from_dataframe", explode)
+    upload(app, "other.csv", VALID_CSV)
+    assert not app.exception, app.exception
+
+    assert app.session_state["active_table"] == "t_policies"
+    engine = app.session_state["db_engine"]
+    frame, error = engine.execute_sql("SELECT * FROM t_policies")
+    assert error is None
+    assert len(frame) == 2
+    assert staging_tables(app) == []
+
+
+def test_a_failed_registration_keeps_the_previous_dataset(app, monkeypatch):
+    """A failure while the table is registered changes nothing."""
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    fingerprint_before = app.session_state.get("dataset_fingerprint")
+
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic registration failure")
+
+    monkeypatch.setattr(
+        type(app.session_state["db_engine"]), "register_dataframe", explode)
+    upload(app, "policies.csv", CHANGED_CSV)
+    assert not app.exception, app.exception
+
+    errors = [element.value for element in app.sidebar.error]
+    assert errors
+    engine = app.session_state["db_engine"]
+    frame, error = engine.execute_sql("SELECT * FROM t_policies")
+    assert error is None
+    assert len(frame) == 2
+    assert app.session_state.get("dataset_fingerprint") == fingerprint_before
+    assert staging_tables(app) == []
+
+
+def test_a_failed_metadata_write_keeps_the_previous_dataset(app, monkeypatch):
+    """A metadata write that fails does not publish the new table."""
+    from core.metadata_store import SQLiteMetadataStore
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    fingerprint_before = app.session_state.get("dataset_fingerprint")
+
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic metadata failure")
+
+    monkeypatch.setattr(SQLiteMetadataStore, "save_dataset_metadata", explode)
+    upload(app, "policies.csv", CHANGED_CSV)
+    assert not app.exception, app.exception
+
+    errors = [element.value for element in app.sidebar.error]
+    assert errors
+    engine = app.session_state["db_engine"]
+    frame, error = engine.execute_sql("SELECT * FROM t_policies")
+    assert error is None, f"the previous dataset is no longer queryable: {error}"
+    assert len(frame) == 2, f"the old rows were destroyed ({len(frame)} rows left)"
+    assert app.session_state.get("dataset_fingerprint") == fingerprint_before
+    assert staging_tables(app) == []
+
+
+def test_a_retry_after_a_failed_upload_succeeds(app, monkeypatch):
+    """A failed upload does not block the next attempt."""
+    from core.semantic_index import SemanticValueIndex
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic index failure")
+
+    monkeypatch.setattr(SemanticValueIndex, "build_index_from_dataframe", explode)
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    assert [element.value for element in app.sidebar.error]
+
+    monkeypatch.undo()
+    upload(app, "policies.csv", CHANGED_CSV)
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_policies"
+    metadata = app.session_state["table_metadata"]["t_policies"]
+    assert metadata["row_count"] == 3
+    assert staging_tables(app) == []
+
+
+def test_a_successful_replacement_publishes_the_new_rows_and_the_fingerprint(app):
+    """The published dataset is the new file, with its own fingerprint."""
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    first_fingerprint = app.session_state.get("dataset_fingerprint")
+    assert first_fingerprint
+
+    upload(app, "policies.csv", CHANGED_CSV)
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_policies"
+    metadata = app.session_state["table_metadata"]["t_policies"]
+    assert metadata["row_count"] == 3
+    assert app.session_state.get("dataset_fingerprint") != first_fingerprint
+    engine = app.session_state["db_engine"]
+    frame, error = engine.execute_sql("SELECT * FROM t_policies")
+    assert error is None
+    assert len(frame) == 3
+    assert staging_tables(app) == []
+
+
+def test_a_published_dataset_leaves_no_staging_table(app):
+    """The staging table is renamed into place, not left behind."""
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    tables = app.session_state["db_engine"].get_all_tables()
+    assert "t_policies" in tables
+    assert staging_tables(app) == []
+
+
+def test_the_catalog_entry_follows_the_published_dataset(app):
+    """The catalog describes the dataset that is actually published."""
+    from core.metadata_store import SQLiteMetadataStore
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    catalog = SQLiteMetadataStore.get_instance().list_datasets()
+    published = [entry for entry in catalog if entry["table_name"] == "t_policies"]
+    assert published, "the published dataset is not in the catalog"
+    assert published[0]["row_count"] == 2
+    assert not [
+        entry for entry in catalog if "__staging_" in entry["table_name"]
+    ], "a staged dataset was left in the catalog"

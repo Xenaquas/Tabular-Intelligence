@@ -5,6 +5,7 @@ import uuid
 import pandas as pd
 import streamlit as st
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables silently
@@ -169,38 +170,38 @@ def init_session():
 
 init_session()
 
-def load_dataset(df: pd.DataFrame, table_name: str, display_name: str):
-    """Registers dataset in DuckDB and compiles local FAISS semantic index.
+def load_dataset(df: pd.DataFrame, table_name: str, display_name: str,
+                fingerprint: Optional[str] = None):
+    """Publishes a dataset atomically.
 
-    The semantic index is built before any session state is written, so a
-    failure cannot leave a half-loaded dataset behind.
+    The table, the semantic index and the metadata are staged first, and they
+    are published only when every step succeeded. A failure leaves the
+    previously active dataset, its rows, its fingerprint, its semantic index
+    and its metadata exactly as they were, and removes only the artifacts of
+    the new upload.
     """
-    meta = st.session_state.db_engine.register_dataframe(df, table_name)
+    engine = st.session_state.db_engine
+    staging_name = f"{table_name}__staging_{uuid.uuid4().hex[:8]}"
+    try:
+        meta = engine.register_dataframe(df, staging_name, persist_metadata=False)
 
-    # Build Semantic Index
-    sem_index = SemanticValueIndex()
-    sem_index.build_index_from_dataframe(df, table_name)
+        # Build Semantic Index before anything is published.
+        sem_index = SemanticValueIndex()
+        sem_index.build_index_from_dataframe(df, table_name)
+
+        engine.publish_staged_table(staging_name, table_name, display_name, meta)
+    except Exception:
+        engine.discard_staged_table(staging_name)
+        raise
 
     st.session_state.table_metadata[table_name] = meta
     st.session_state.active_table = table_name
     st.session_state.active_dataset_name = display_name
     st.session_state.semantic_index = sem_index
     set_semantic_index(sem_index)
+    if fingerprint is not None:
+        st.session_state["dataset_fingerprint"] = fingerprint
     logger.info(f"Loaded dataset '{display_name}' as table '{table_name}'.")
-
-
-def discard_dataset(table_name: str):
-    """Removes a partially registered dataset and clears the session state."""
-    try:
-        st.session_state.db_engine.execute_sql(f'DROP TABLE IF EXISTS "{table_name}"')
-    except Exception as cleanup_error:
-        logger.warning(f"Cleanup of '{table_name}' failed: {cleanup_error}")
-    st.session_state.table_metadata.pop(table_name, None)
-    if st.session_state.active_table == table_name:
-        st.session_state.active_table = None
-        st.session_state.active_dataset_name = None
-        st.session_state.semantic_index = None
-        set_semantic_index(None)
 
 # Auto-load built-in benchmark dataset on startup
 if not st.session_state.active_table:
@@ -249,12 +250,17 @@ with st.sidebar:
                 else:
                     with st.spinner(f"Ingesting {decision.display_name}..."):
                         try:
-                            load_dataset(decision.frame, decision.table_name, decision.display_name)
+                            load_dataset(
+                                decision.frame,
+                                decision.table_name,
+                                decision.display_name,
+                                fingerprint=decision.fingerprint,
+                            )
                         except Exception:
-                            discard_dataset(decision.table_name)
+                            # The staged upload was already discarded; the
+                            # dataset that was active before is untouched.
                             st.error("The file could not be registered as an analysis dataset. Check the file contents and upload it again.")
                         else:
-                            st.session_state["dataset_fingerprint"] = decision.fingerprint
                             st.rerun()
 
     # Active Dataset Overview Card

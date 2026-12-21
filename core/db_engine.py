@@ -1,6 +1,7 @@
 import time
 
 import duckdb
+import pyarrow as pa
 import threading
 import pandas as pd
 from dataclasses import dataclass
@@ -14,6 +15,39 @@ DEFAULT_QUERY_TIMEOUT_S = 30.0
 DEFAULT_ROW_LIMIT = 5000
 COMPLETE_COLUMN_ROW_BUDGET = 250_000
 COMPLETE_COLUMN_CHUNK_ROWS = 50_000
+
+
+def _series_from_arrow(array, arrow_type):
+    '''Converts one Arrow column into a pandas Series that keeps its values.
+
+    A nullable integer becomes a nullable integer dtype instead of a float,
+    so a value that does not fit a float64 stays exact. A decimal keeps its
+    exact value, and a timestamp keeps the resolution DuckDB used.
+    '''
+    if pa.types.is_integer(arrow_type) or pa.types.is_unsigned_integer(arrow_type):
+        values = array.fill_null(0).to_numpy(zero_copy_only=False)
+        if values.dtype == object:
+            # A 128 bit integer has no numpy counterpart; it stays exact as
+            # Python integers.
+            return pd.Series(values, dtype=object)
+        if array.null_count:
+            nullable = 'UInt64' if pa.types.is_unsigned_integer(arrow_type) else 'Int64'
+            series = pd.Series(pd.array(values, dtype=nullable))
+            series[array.is_null().to_numpy(zero_copy_only=False)] = pd.NA
+            return series
+        return pd.Series(values)
+    if pa.types.is_decimal(arrow_type):
+        return pd.Series(array.to_pylist(), dtype=object)
+    if pa.types.is_timestamp(arrow_type):
+        unit = arrow_type.unit
+        return pd.Series(array.to_numpy(zero_copy_only=False), dtype=f'datetime64[{unit}]')
+    if pa.types.is_boolean(arrow_type):
+        if array.null_count:
+            return pd.Series(pd.array(array.to_pylist(), dtype='boolean'))
+        return pd.Series(array.to_numpy(zero_copy_only=False), dtype='bool')
+    if pa.types.is_floating(arrow_type):
+        return pd.Series(array.to_numpy(zero_copy_only=False), dtype='float64')
+    return pd.Series(array.to_pylist(), dtype=object)
 
 
 class ResourceBudgetExceeded(Exception):
@@ -85,10 +119,14 @@ class DatabaseEngine:
                 cls._instance = cls()
             return cls._instance
 
-    def register_dataframe(self, df: pd.DataFrame, table_name: str) -> Dict[str, Any]:
+    def register_dataframe(self, df: pd.DataFrame, table_name: str,
+                           persist_metadata: bool = True) -> Dict[str, Any]:
         """
         Registers a Pandas DataFrame as a DuckDB table.
         Computes initial column-level metadata and memory footprint.
+
+        ``persist_metadata`` is False while a dataset is staged: the catalog
+        entry belongs to the published table, not to the staged one.
         """
         with self._query_lock:
             # Clean column names for SQL compatibility (strip whitespace, replace special chars)
@@ -136,11 +174,12 @@ class DatabaseEngine:
             self._table_metadata[table_name] = metadata
             
             # Persist metadata to SQLite
-            try:
-                from core.metadata_store import SQLiteMetadataStore
-                SQLiteMetadataStore.get_instance().save_dataset_metadata(table_name, table_name, metadata)
-            except Exception as e:
-                logger.debug(f"SQLite metadata save notice: {e}")
+            if persist_metadata:
+                try:
+                    from core.metadata_store import SQLiteMetadataStore
+                    SQLiteMetadataStore.get_instance().save_dataset_metadata(table_name, table_name, metadata)
+                except Exception as e:
+                    logger.debug(f"SQLite metadata save notice: {e}")
 
             logger.info(f"Registered table '{table_name}' with {row_count} rows and {col_count} columns ({memory_mb} MB) [DuckDB + SQLite]")
             return metadata
@@ -203,6 +242,56 @@ class DatabaseEngine:
                 logger.error(f'SQL Unexpected Error: {err_msg}\nQuery was:\n{query}')
                 return QueryResult(frame=None, error=err_msg, row_limit=limit)
 
+    def publish_staged_table(self, staging_name: str, final_name: str,
+                              display_name: Optional[str] = None,
+                              metadata: Optional[Dict[str, Any]] = None) -> None:
+        """Publishes a staged table under its final name, atomically.
+
+        The live table is replaced and the metadata is written inside one
+        transaction. If any step fails, the transaction is rolled back: the
+        previous table keeps its name and its rows, the previous metadata is
+        untouched, and the staged table stays staged.
+        """
+        with self._query_lock:
+            self._conn.execute("BEGIN TRANSACTION")
+            try:
+                self._conn.execute(f'DROP TABLE IF EXISTS "{final_name}"')
+                self._conn.execute(f'ALTER TABLE "{staging_name}" RENAME TO "{final_name}"')
+                if metadata is not None:
+                    from core.metadata_store import SQLiteMetadataStore
+                    SQLiteMetadataStore.get_instance().save_dataset_metadata(
+                        final_name, display_name or final_name, metadata, strict=True)
+                self._conn.execute("COMMIT")
+            except Exception:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except Exception as rollback_error:
+                    logger.warning(f"Rollback of the staged publish failed: {rollback_error}")
+                raise
+        staged_metadata = self._table_metadata.pop(staging_name, None)
+        if staged_metadata is not None:
+            # The published table carries its published name.
+            staged_metadata["table_name"] = final_name
+            self._table_metadata[final_name] = staged_metadata
+
+    def discard_staged_table(self, staging_name: str) -> None:
+        """Removes a staged table and its catalog entry.
+
+        Only the artifacts of the staged upload are removed. The live table,
+        its rows and its metadata are not touched.
+        """
+        with self._query_lock:
+            try:
+                self._conn.execute(f'DROP TABLE IF EXISTS "{staging_name}"')
+            except Exception as cleanup_error:
+                logger.warning(f"Cleanup of the staged table '{staging_name}' failed: {cleanup_error}")
+            self._table_metadata.pop(staging_name, None)
+            try:
+                from core.metadata_store import SQLiteMetadataStore
+                SQLiteMetadataStore.get_instance().delete_dataset_metadata(staging_name)
+            except Exception as cleanup_error:
+                logger.debug(f"Staged metadata cleanup notice: {cleanup_error}")
+
     def execute_aggregate(self, aggregate_sql: str,
                            timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
         '''Executes an aggregate query that has to collapse to a single row.
@@ -255,7 +344,9 @@ class DatabaseEngine:
         '''
         started = time.monotonic()
         self._conn.execute(query)
-        columns = self._result_columns()
+        reader = self._conn.to_arrow_reader(chunk_size)
+        schema = reader.schema
+        chunks = iter(reader)
         total = 0
         while True:
             if timeout_s is not None and (time.monotonic() - started) > timeout_s:
@@ -263,42 +354,71 @@ class DatabaseEngine:
                     f'The read exceeded the {timeout_s:g}s time budget after {total:,} rows.',
                     limit=max_total_rows,
                 )
-            rows = self._conn.fetchmany(chunk_size)
-            if not rows:
+            batch = next(chunks, None)
+            if batch is None:
                 break
-            total += len(rows)
+            total += batch.num_rows
             if total > max_total_rows:
                 raise ResourceBudgetExceeded(
                     f'This analysis needs more than {max_total_rows:,} rows, which is above the budget.',
                     limit=max_total_rows,
                 )
-            yield self._frame_from_rows(rows, columns)
+            yield self._frame_from_arrow_columns(
+                pa.Table.from_batches([batch], schema=schema))
 
     def _read_bounded(self, query: str, limit: int) -> Tuple[pd.DataFrame, bool]:
         '''Reads at most limit rows and reports whether more existed.
 
-        The read asks for one row more than the limit, so an overflow is
-        detected without materializing the rest of the result.
+        The read asks the cursor for one batch of limit + 1 rows, so an
+        overflow is detected without materializing the rest of the result.
+        The DuckDB types are preserved in the returned frame: a nullable
+        BIGINT does not become a float, and a DECIMAL does not lose its
+        trailing digits.
         '''
         self._conn.execute(query)
-        columns = self._result_columns()
-        rows = self._conn.fetchmany(limit + 1)
-        overflowed = len(rows) > limit
+        reader = self._conn.to_arrow_reader(limit + 1)
+        schema = reader.schema
+        batch = next(iter(reader), None)
+        rows_read = 0 if batch is None else batch.num_rows
+        overflowed = rows_read > limit
+        if batch is None:
+            frame = self._frame_from_arrow_columns(pa.Table.from_batches([], schema=schema))
+        else:
+            frame = self._frame_from_arrow_columns(
+                pa.Table.from_batches([batch], schema=schema))
         if overflowed:
-            rows = rows[:limit]
-        return self._frame_from_rows(rows, columns), overflowed
-
-    def _result_columns(self) -> List[str]:
-        '''Returns the column names of the last executed statement.'''
-        description = self._conn.description or []
-        return [str(column[0]) for column in description]
+            frame = frame.iloc[:limit]
+        return frame, overflowed
 
     @staticmethod
-    def _frame_from_rows(rows, columns) -> pd.DataFrame:
-        '''Builds a DataFrame from fetched rows without materializing more.'''
-        if not columns:
-            return pd.DataFrame(rows)
-        return pd.DataFrame(rows, columns=columns)
+    def _frame_from_arrow_columns(table) -> pd.DataFrame:
+        '''Builds a DataFrame from Arrow columns, keeping the DuckDB types.'''
+        series = []
+        names = []
+        for index, field in enumerate(table.schema):
+            series.append(_series_from_arrow(table.column(index), field.type))
+            names.append(field.name)
+        if not series:
+            return pd.DataFrame()
+        frame = pd.concat(series, axis=1)
+        frame.columns = names
+        return frame
+
+    def _fetch_frame(self, query: str, limit: int) -> pd.DataFrame:
+        '''Reads a bounded result and keeps the DuckDB types.
+
+        Used for the small reads the interface shows: the sample rows and
+        the schema samples. Those values are shown to the user, so they have
+        to be exact as well.
+        '''
+        self._conn.execute(query)
+        reader = self._conn.to_arrow_reader(limit + 1)
+        schema = reader.schema
+        batch = next(iter(reader), None)
+        if batch is None:
+            return self._frame_from_arrow_columns(pa.Table.from_batches([], schema=schema))
+        frame = self._frame_from_arrow_columns(pa.Table.from_batches([batch], schema=schema))
+        return frame.iloc[:limit]
 
     def execute_sql(self, query: str, max_rows: Optional[int] = DEFAULT_ROW_LIMIT) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
         """
@@ -339,7 +459,7 @@ class DatabaseEngine:
             if not cols:
                 return f"-- Table '{table_name}' does not exist or has no columns."
             
-            sample_df = self._conn.execute(f"SELECT * FROM {table_name} LIMIT 3").fetchdf()
+            sample_df = self._fetch_frame(f"SELECT * FROM {table_name} LIMIT 3", 3)
             
             lines = [f"CREATE TABLE {table_name} ("]
             col_defs = []
@@ -359,7 +479,7 @@ class DatabaseEngine:
         """Fetches first N sample rows from table."""
         with self._query_lock:
             try:
-                return self._conn.execute(f"SELECT * FROM {table_name} LIMIT {limit}").fetchdf()
+                return self._fetch_frame(f"SELECT * FROM {table_name} LIMIT {limit}", limit)
             except Exception as e:
                 logger.error(f"Failed to get sample rows for {table_name}: {e}")
                 return pd.DataFrame()

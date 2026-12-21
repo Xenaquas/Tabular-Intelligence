@@ -15,18 +15,18 @@ from core.tools.stats_tools import calculate_distribution_stats
 
 
 class RecordingConnection:
-    """Wraps the DuckDB connection and records the requested fetch sizes."""
+    """Wraps the DuckDB connection and records the requested read sizes."""
 
     def __init__(self, connection):
         self._connection = connection
-        self.fetch_sizes = []
+        self.reader_sizes = []
 
     def execute(self, query):
         return self._connection.execute(query)
 
-    def fetchmany(self, size):
-        self.fetch_sizes.append(size)
-        return self._connection.fetchmany(size)
+    def to_arrow_reader(self, size):
+        self.reader_sizes.append(size)
+        return self._connection.to_arrow_reader(size)
 
     def __getattr__(self, name):
         return getattr(self._connection, name)
@@ -38,7 +38,7 @@ def test_result_fetch_asks_for_one_row_more_than_the_limit(engine, monkeypatch):
     recorder = RecordingConnection(engine._conn)
     monkeypatch.setattr(engine, "_conn", recorder)
     result = engine.execute_sql_detailed("SELECT * FROM large_fixture", max_rows=100)
-    assert recorder.fetch_sizes == [101]
+    assert recorder.reader_sizes == [101]
     assert len(result.frame) == 100
     assert result.returned_rows == 100
 

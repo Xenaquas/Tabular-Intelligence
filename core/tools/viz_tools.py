@@ -46,11 +46,17 @@ def generate_plotly_chart(
     y_col: Optional[str] = None,
     color_col: Optional[str] = None,
     sql_query: Optional[str] = None,
-    orientation: str = "v"
+    orientation: str = "v",
+    data_source: str = "auto"
 ) -> str:
     """
     Generates an accurate, high-contrast, light-themed Plotly chart and registers it with the live canvas.
-    
+
+    The rows a chart plots always come from the source that was asked for.
+    A chart never falls back to the previous result set on its own: the
+    previous rows are only used when ``data_source`` asks for them, and the
+    message then says where those rows came from.
+
     Args:
         chart_type (str): Type of visualization: 'bar', 'line', 'scatter', 'histogram', 'box', 'pie', 'area'.
         title (str): Descriptive chart title displayed at the top.
@@ -60,7 +66,9 @@ def generate_plotly_chart(
         color_col (Optional[str]): Optional categorical column name to group/color distinct series.
         sql_query (Optional[str]): Custom SQL query to derive the exact aggregated chart dataset.
         orientation (str): 'v' for vertical bars/boxes, 'h' for horizontal bars.
-        
+        data_source (str): 'auto' uses the query or the table. 'last_result' uses the
+            previous query result of this session, and says so in the message.
+
     Returns:
         str: Summary confirmation of the generated chart rendered on the agent canvas.
     """
@@ -74,7 +82,29 @@ def generate_plotly_chart(
     # Why the total is unknown, when it is. The wording differs per path: a
     # failed count and a cut query result are different facts.
     unknown_total_note = "the exact number of rows the query produced is unknown"
-    if sql_query:
+    # Where the plotted rows came from. It is reported in the message, so a
+    # chart can never be attributed to a source it did not come from.
+    source_note = ""
+
+    if data_source == "last_result":
+        # An explicit request for the previous result set of this session.
+        last_df = store.get_all().get("last_dataframe")
+        if last_df is None or last_df.empty:
+            return (
+                "There is no previous query result in this session to chart. "
+                "Run a query first, or ask for a table or a chart query."
+            )
+        df = last_df.copy()
+        # The provenance of the chart is the provenance of the rows it plots.
+        result_meta = store.get_all().get("last_dataframe_meta") or {}
+        last_sql = store.get_all().get("last_sql")
+        source_note = (
+            "the previous query result of this session"
+            + (f" (`{last_sql}`)" if last_sql else "")
+        )
+    elif data_source != "auto":
+        return f"Unknown data_source '{data_source}'. Use 'auto' or 'last_result'."
+    elif sql_query:
         chart_result = engine.execute_sql_detailed(sql_query)
         df, err = chart_result.frame, chart_result.error
         result_meta = chart_result.as_metadata()
@@ -82,67 +112,57 @@ def generate_plotly_chart(
             return f"Error executing chart SQL query: {err}"
         if df is None or df.empty:
             return "The chart query returned no rows to plot."
+        source_note = "the chart query"
     else:
         # Check if table exists in DuckDB
         schema = engine.get_table_schema(table_name)
         if not schema:
-            last_df = store.get_all().get("last_dataframe")
-            if last_df is not None and not last_df.empty:
-                df = last_df.copy()
-                # The provenance of the chart is the provenance of the rows it
-                # plots, not the provenance of the last query.
-                result_meta = store.get_all().get("last_dataframe_meta")
+            return (
+                f"Table '{table_name}' does not exist in this session. "
+                "Ask for an existing table, or pass data_source='last_result' "
+                "to chart the previous query result."
+            )
 
-        if df is None:
-            chart_result = engine.execute_sql_detailed(
-                f"SELECT * FROM {table_name} LIMIT {CHART_SAMPLE_LIMIT}")
-            df, err = chart_result.frame, chart_result.error
-            result_meta = chart_result.as_metadata()
-            if err is None and df is not None and not df.empty:
-                # The sample limit is a chart limit, not the query's own limit.
-                # The real table size is measured so the chart never claims to
-                # show a complete table when it shows a sample. When the
-                # measurement fails the size stays unknown and the chart is
-                # marked partial rather than complete.
-                counted, count_error = engine.execute_aggregate(
-                    f"SELECT COUNT(*) AS row_total FROM {table_name}")
-                if count_error or counted is None or counted.empty:
-                    # The size could not be measured. The chart stays partial:
-                    # a size that was never measured is never claimed.
-                    unknown_total_note = "the size of the underlying table could not be measured"
-                    result_meta = {
-                        "returned_rows": result_meta["returned_rows"],
-                        "total_rows": None,
-                        "truncated": True,
-                        "row_limit": CHART_SAMPLE_LIMIT,
-                        "is_complete": False,
-                    }
-                else:
-                    table_rows = int(counted.iloc[0]["row_total"])
-                    result_meta = {
-                        "returned_rows": result_meta["returned_rows"],
-                        "total_rows": table_rows,
-                        "truncated": table_rows > result_meta["returned_rows"],
-                        "row_limit": CHART_SAMPLE_LIMIT,
-                        "is_complete": table_rows <= result_meta["returned_rows"],
-                    }
-            if err or df is None or df.empty:
-                # The table exists, so the previous result set is not a
-                # substitute for it. An empty table is reported as empty and
-                # a failed read is reported as a failure.
-                if not err:
-                    return f"Table '{table_name}' has no rows to chart."
-                return f"Error fetching data from table '{table_name}': {err}"
-
-    # If requested columns are not in current df, check if last_dataframe contains them
-    last_df = store.get_all().get("last_dataframe")
-    if last_df is not None and not last_df.empty:
-        if (x_col and x_col not in df.columns and x_col in last_df.columns) or \
-           (y_col and y_col not in df.columns and y_col in last_df.columns):
-            # The rows come from the previous result set, so the provenance
-            # has to be the provenance of those rows.
-            df = last_df.copy()
-            result_meta = store.get_all().get("last_dataframe_meta")
+        chart_result = engine.execute_sql_detailed(
+            f"SELECT * FROM {table_name} LIMIT {CHART_SAMPLE_LIMIT}")
+        df, err = chart_result.frame, chart_result.error
+        result_meta = chart_result.as_metadata()
+        if err is None and df is not None and not df.empty:
+            # The sample limit is a chart limit, not the query's own limit.
+            # The real table size is measured so the chart never claims to
+            # show a complete table when it shows a sample. When the
+            # measurement fails the size stays unknown and the chart is
+            # marked partial rather than complete.
+            counted, count_error = engine.execute_aggregate(
+                f"SELECT COUNT(*) AS row_total FROM {table_name}")
+            if count_error or counted is None or counted.empty:
+                # The size could not be measured. The chart stays partial:
+                # a size that was never measured is never claimed.
+                unknown_total_note = "the size of the underlying table could not be measured"
+                result_meta = {
+                    "returned_rows": result_meta["returned_rows"],
+                    "total_rows": None,
+                    "truncated": True,
+                    "row_limit": CHART_SAMPLE_LIMIT,
+                    "is_complete": False,
+                }
+            else:
+                table_rows = int(counted.iloc[0]["row_total"])
+                result_meta = {
+                    "returned_rows": result_meta["returned_rows"],
+                    "total_rows": table_rows,
+                    "truncated": table_rows > result_meta["returned_rows"],
+                    "row_limit": CHART_SAMPLE_LIMIT,
+                    "is_complete": table_rows <= result_meta["returned_rows"],
+                }
+        if err or df is None or df.empty:
+            # The table exists, so the previous result set is not a
+            # substitute for it. An empty table is reported as empty and
+            # a failed read is reported as a failure.
+            if not err:
+                return f"Table '{table_name}' has no rows to chart."
+            return f"Error fetching data from table '{table_name}': {err}"
+        source_note = f"a {CHART_SAMPLE_LIMIT:,}-row sample of table '{table_name}'"
 
     # Verify column existence in df with smart case-insensitive fallback
     for c in [x_col, y_col, color_col]:
@@ -153,8 +173,19 @@ def generate_plotly_chart(
                 elif c == y_col: y_col = matching[0]
                 elif c == color_col: color_col = matching[0]
 
-    if x_col not in df.columns and len(df.columns) > 0:
-        x_col = df.columns[0]
+    # The rows a chart plots must contain the axes that were asked for. A
+    # missing axis is an error, never a reason to plot other rows under the
+    # requested title. A missing colour column only costs the colouring.
+    if color_col and color_col not in df.columns:
+        color_col = None
+    missing = [name for name in (x_col, y_col) if name and name not in df.columns]
+    if missing or not x_col:
+        available = ", ".join(str(column) for column in df.columns) or "none"
+        wanted = ", ".join(missing) if missing else "the X axis"
+        return (
+            f"Error: the chart source has no {wanted}. "
+            f"Available columns: {available}. No chart was created."
+        )
 
     fig = None
     c_type = chart_type.lower().strip()
@@ -278,6 +309,8 @@ def generate_plotly_chart(
             store.set_result_meta(result_meta)
         
         message = f"✅ Generated high-contrast Plotly `{c_type}` visualization: **{title}** (X: `{x_col}`, Y: `{y_col}`). The chart is rendered in the live canvas."
+        if source_note:
+            message += f" The rows come from {source_note}."
         if result_meta and result_meta.get("truncated"):
             total_rows = result_meta.get("total_rows")
             if total_rows is None:
