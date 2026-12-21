@@ -59,12 +59,17 @@ def app(monkeypatch, tmp_path):
         pytest_socket.disable_socket()
 
 
-def select_upload_option(instance):
-    """Switches the sidebar to the custom upload data source."""
+def select_sidebar_option(instance, label_fragment: str):
+    """Switches the sidebar data source radio to the matching option."""
     radio = instance.sidebar.radio[0]
-    target = next(option for option in radio.proto.options if "Upload Custom Data" in option)
+    target = next(option for option in radio.proto.options if label_fragment in option)
     radio.set_value(target).run()
     return instance
+
+
+def select_upload_option(instance):
+    """Switches the sidebar to the custom upload data source."""
+    return select_sidebar_option(instance, "Upload Custom Data")
 
 
 def upload(instance, filename: str, content: bytes):
@@ -125,3 +130,14 @@ def test_empty_upload_is_reported_without_a_traceback(app):
     assert "empty" in errors[0].lower()
     assert "Traceback" not in errors[0]
 
+def test_upload_after_switching_back_to_the_benchmark_is_loaded_again(app):
+    """An unchanged file must still load when it is not the active dataset."""
+    upload(app, "policies.csv", VALID_CSV)
+    assert app.session_state["active_table"] == "t_policies"
+    select_sidebar_option(app, "Built-in Retail Benchmark")
+    assert app.session_state["active_table"] == "retail_sales"
+
+    select_sidebar_option(app, "Upload Custom Data")
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_policies"

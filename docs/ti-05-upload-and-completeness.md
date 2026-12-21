@@ -40,6 +40,10 @@ crafted file name cannot inject markup into the interface.
 
 ### Failure handling
 
+The content fingerprint describes the **active** dataset, not the last uploaded file.
+Switching back to the built-in benchmark clears it, so re-uploading a file that is no
+longer active loads it again instead of being skipped as already loaded.
+
 A rejected or failed upload never registers a table. The semantic index is
 built before any session state is written, and a failure during registration
 drops the partially created table and clears the active dataset, so no stale or
@@ -83,13 +87,13 @@ Linux, Python 3.12.16, dependencies installed from the committed `uv.lock`.
 
 | Command | Result | Exit |
 |---|---|---|
-| `pytest -q` on this branch | 89 passed, 2 skipped, 3 xfailed | 0 |
+| `pytest -q` on this branch | 90 passed, 2 skipped, 3 xfailed | 0 |
 | `pytest -q` on base `3d9e188` | 47 passed, 2 skipped, 4 xfailed | 0 |
 | `pytest --runxfail tests/offline/test_known_limitations.py` | 3 failed | 1 |
 | `python scripts/check_baseline.py` | 42 sources compiled, 41 modules imported, sockets blocked | 0 |
 
 New coverage: 24 upload-service tests, 10 completeness tests, 2 ingestion
-regressions and 6 Streamlit AppTest upload tests.
+regressions and 7 Streamlit AppTest upload tests.
 
 The AppTest file lifts the socket guard for the duration of the test because
 AppTest needs a local socket pair for its event loop. Every HTTP call and every

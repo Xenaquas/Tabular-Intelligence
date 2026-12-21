@@ -223,6 +223,9 @@ with st.sidebar:
         if st.session_state.active_table != "retail_sales":
             df_bench = pd.read_csv("data/retail_sales_sample.csv")
             load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+            # The fingerprint describes the active dataset; the built-in
+            # benchmark is not an uploaded file.
+            st.session_state["dataset_fingerprint"] = None
             st.rerun()
     else:
         uploaded_file = st.file_uploader(
