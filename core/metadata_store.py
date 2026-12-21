@@ -122,6 +122,56 @@ class SQLiteMetadataStore:
         except Exception as e:
             logger.error(f"Failed to delete metadata in SQLite for table '{table_name}': {e}")
 
+    def get_dataset_metadata_row(self, table_name: str) -> Optional[Dict[str, Any]]:
+        """Returns the raw catalog row of a table.
+
+        The row is captured before a publish writes it, so a failed publish
+        can put the previous entry back exactly as it was.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT * FROM dataset_catalog WHERE table_name = ?", (table_name,))
+                row = cursor.fetchone()
+                return dict(row) if row else None
+        except Exception as e:
+            logger.error(f"Failed to read the catalog row for '{table_name}': {e}")
+            return None
+
+    def restore_dataset_metadata_row(self, table_name: str,
+                                     row: Optional[Dict[str, Any]]) -> None:
+        """Restores a catalog entry after a failed publish.
+
+        A row restores the previous entry exactly. Without a row the entry is
+        removed, because there was no published dataset under that name
+        before the failed publish.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                if row is None:
+                    cursor.execute(
+                        "DELETE FROM dataset_catalog WHERE table_name = ?", (table_name,))
+                else:
+                    cursor.execute("""
+                        INSERT OR REPLACE INTO dataset_catalog
+                        (table_name, display_name, row_count, column_count, memory_mb,
+                         columns_json, schema_json, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                    """, (
+                        row.get("table_name", table_name),
+                        row.get("display_name"),
+                        row.get("row_count"),
+                        row.get("column_count"),
+                        row.get("memory_mb"),
+                        row.get("columns_json"),
+                        row.get("schema_json"),
+                        row.get("created_at"),
+                    ))
+                conn.commit()
+        except Exception as e:
+            logger.error(f"Failed to restore the catalog row for '{table_name}': {e}")
+
     def log_query_execution(
         self,
         table_name: str,

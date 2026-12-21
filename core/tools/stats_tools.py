@@ -259,9 +259,11 @@ def detect_outliers_iqr_zscore(table_name: str, column_name: str, method: str = 
         f"SELECT {column_name} AS extreme FROM {table_name} "
         f"WHERE {column_name} IS NOT NULL AND {condition} AND {column_name} > {upper_bound} "
         f"ORDER BY {column_name} DESC LIMIT 3")
-    top_low = ([float(value) for value in low_result.frame["extreme"].tolist()]
+    # The extreme values keep their own type: a large integer would
+    # lose its last digit when it is turned into a float.
+    top_low = (low_result.frame["extreme"].tolist()
                if low_result.frame is not None else [])
-    top_high = ([float(value) for value in high_result.frame["extreme"].tolist()]
+    top_high = (high_result.frame["extreme"].tolist()
                 if high_result.frame is not None else [])
 
     store.set_result_meta({
@@ -279,9 +281,9 @@ def detect_outliers_iqr_zscore(table_name: str, column_name: str, method: str = 
 
     if outlier_count > 0:
         if top_low:
-            lines.append(f"- **Lowest Extreme Values:** {top_low}")
+            lines.append(f"- **Lowest Extreme Values:** {[str(value) for value in top_low]}")
         if top_high:
-            lines.append(f"- **Highest Extreme Values:** {top_high}")
+            lines.append(f"- **Highest Extreme Values:** {[str(value) for value in top_high]}")
     else:
         lines.append("- *No anomalous data points fell outside the computed cutoff boundaries.*")
 

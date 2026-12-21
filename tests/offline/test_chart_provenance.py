@@ -291,3 +291,20 @@ def test_a_chart_does_not_replace_the_provenance_of_the_displayed_rows(engine):
     store = ArtifactStore.get_instance()
     assert store.displayed_result_meta()["truncated"] is True
     assert store.get_all()["last_result_meta"]["truncated"] is False
+
+
+def test_a_failed_chart_leaves_no_chart_on_the_canvas(engine):
+    """A chart that fails does not leave the chart of an earlier request.
+
+    The earlier chart was built from different rows. Keeping it on the
+    canvas would show a chart that does not belong to the answer.
+    """
+    register_table(engine, "other_table", 5)
+
+    built = generate_plotly_chart("line", "good", "other_table", "x", "y")
+    assert "Generated" in built
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is not None
+
+    failed = generate_plotly_chart("line", "bad", "other_table", "missing_axis", "y")
+    assert "No chart was created" in failed
+    assert ArtifactStore.get_instance().get_all()["last_chart_spec"] is None

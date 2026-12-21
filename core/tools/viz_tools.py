@@ -1,7 +1,5 @@
-from typing import Optional, List
-import json
+from typing import Optional
 import pandas as pd
-import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from core.db_engine import DatabaseEngine
@@ -75,6 +73,10 @@ def generate_plotly_chart(
     engine = DatabaseEngine.get_instance()
     store = ArtifactStore.get_instance()
     store.add_trace("Visualization Agent", "Building Chart", f"{chart_type.upper()}: {title}")
+    # The chart of this request replaces the chart of an earlier request.
+    # A request that fails therefore leaves no chart on the canvas, instead
+    # of the earlier one under a title that was never charted.
+    store.clear_chart()
     
     # 1. Fetch data
     df = None

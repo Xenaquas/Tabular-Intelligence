@@ -207,8 +207,13 @@ def load_dataset(df: pd.DataFrame, table_name: str, display_name: str,
 if not st.session_state.active_table:
     benchmark_path = Path("data/retail_sales_sample.csv")
     if benchmark_path.exists():
-        df_bench = pd.read_csv(benchmark_path)
-        load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+        try:
+            df_bench = pd.read_csv(benchmark_path)
+            load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+        except Exception as bootstrap_error:
+            # A catalog or index failure must not stop the interface from
+            # starting. The user can still load a dataset from the sidebar.
+            logger.warning(f"The built-in benchmark could not be loaded: {bootstrap_error}")
 
 # --- 4. Clean Stakeholder Sidebar
 with st.sidebar:
@@ -222,12 +227,19 @@ with st.sidebar:
     
     if dataset_option == "📦 Built-in Retail Benchmark":
         if st.session_state.active_table != "retail_sales":
-            df_bench = pd.read_csv("data/retail_sales_sample.csv")
-            load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
-            # The fingerprint describes the active dataset; the built-in
-            # benchmark is not an uploaded file.
-            st.session_state["dataset_fingerprint"] = None
-            st.rerun()
+            try:
+                df_bench = pd.read_csv("data/retail_sales_sample.csv")
+                load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+            except Exception as benchmark_error:
+                # The interface stays usable: the failure is reported and the
+                # session keeps whatever dataset it had.
+                logger.warning(f"The built-in benchmark could not be loaded: {benchmark_error}")
+                st.error("The built-in benchmark could not be loaded. Upload a file instead.")
+            else:
+                # The fingerprint describes the active dataset; the built-in
+                # benchmark is not an uploaded file.
+                st.session_state["dataset_fingerprint"] = None
+                st.rerun()
     else:
         uploaded_file = st.file_uploader(
             "Upload Excel or CSV file",

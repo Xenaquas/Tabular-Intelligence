@@ -406,3 +406,19 @@ def test_the_catalog_entry_follows_the_published_dataset(app):
     assert not [
         entry for entry in catalog if "__staging_" in entry["table_name"]
     ], "a staged dataset was left in the catalog"
+
+
+def test_the_uploaded_value_is_exact_in_the_interface(app):
+    """The value the user sees after an upload is the value in the file.
+
+    The file has a missing cell next to a large integer. The column has to
+    stay an integer column all the way into the interface.
+    """
+    upload(app, "big.csv", b"policy_id,premium\nP001,9007199254740993\nP002,\n")
+    assert not app.exception, app.exception
+    assert app.session_state["active_table"] == "t_big"
+
+    metadata = app.session_state["table_metadata"]["t_big"]
+    premium = [column for column in metadata["schema"] if column["column_name"] == "premium"][0]
+    assert premium["column_type"] == "BIGINT", premium
+    assert metadata["row_count"] == 2

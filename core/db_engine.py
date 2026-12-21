@@ -28,7 +28,8 @@ def _series_from_arrow(array, arrow_type):
         values = array.fill_null(0).to_numpy(zero_copy_only=False)
         if values.dtype == object:
             # A 128 bit integer has no numpy counterpart; it stays exact as
-            # Python integers.
+            # Python integers. DuckDB itself maps a HUGEINT to a 128 bit
+            # decimal, so it arrives through the decimal branch below.
             return pd.Series(values, dtype=object)
         if array.null_count:
             nullable = 'UInt64' if pa.types.is_unsigned_integer(arrow_type) else 'Int64'
@@ -40,6 +41,10 @@ def _series_from_arrow(array, arrow_type):
         return pd.Series(array.to_pylist(), dtype=object)
     if pa.types.is_timestamp(arrow_type):
         unit = arrow_type.unit
+        if getattr(arrow_type, "tz", None) is not None:
+            # A timestamp with a time zone keeps its offset, so the wall
+            # clock the database stored is the wall clock that is shown.
+            return pd.Series(array.to_pandas())
         return pd.Series(array.to_numpy(zero_copy_only=False), dtype=f'datetime64[{unit}]')
     if pa.types.is_boolean(arrow_type):
         if array.null_count:
@@ -48,6 +53,14 @@ def _series_from_arrow(array, arrow_type):
     if pa.types.is_floating(arrow_type):
         return pd.Series(array.to_numpy(zero_copy_only=False), dtype='float64')
     return pd.Series(array.to_pylist(), dtype=object)
+
+
+class StagedPublishError(RuntimeError):
+    """Raised when a staged dataset could not be published safely.
+
+    The message is safe to show to a user: it states what happened and it
+    never contains a file path, a file content or a traceback.
+    """
 
 
 class ResourceBudgetExceeded(Exception):
@@ -110,6 +123,10 @@ class DatabaseEngine:
         self._conn = duckdb.connect(database=db_path)
         self._query_lock = threading.Lock()
         self._table_metadata: Dict[str, Dict[str, Any]] = {}
+        # A publish that could not be rolled back leaves the engine in an
+        # unknown state. The engine refuses further publishes from then on,
+        # instead of writing a second dataset on top of it.
+        self._publish_poisoned = False
         logger.info(f"Initialized DatabaseEngine with db_path='{db_path}'")
 
     @classmethod
@@ -248,31 +265,83 @@ class DatabaseEngine:
         """Publishes a staged table under its final name, atomically.
 
         The live table is replaced and the metadata is written inside one
-        transaction. If any step fails, the transaction is rolled back: the
-        previous table keeps its name and its rows, the previous metadata is
-        untouched, and the staged table stays staged.
+        transaction. If any step fails, the transaction is rolled back and the
+        catalog entry is put back the way it was: the previous table keeps its
+        name and its rows, the previous metadata describes the previous
+        dataset again, and the staged table stays staged.
+
+        The catalog is a separate store, so it cannot take part in the
+        database transaction. Its previous state is therefore captured before
+        the write and restored when the publish fails.
         """
         with self._query_lock:
+            if self._publish_poisoned:
+                raise StagedPublishError(
+                    "This session cannot publish another dataset: an earlier "
+                    "publish could not be undone. Restart the session to load "
+                    "a new dataset."
+                )
+            previous_catalog = None
+            catalog_written = False
             self._conn.execute("BEGIN TRANSACTION")
             try:
                 self._conn.execute(f'DROP TABLE IF EXISTS "{final_name}"')
                 self._conn.execute(f'ALTER TABLE "{staging_name}" RENAME TO "{final_name}"')
                 if metadata is not None:
                     from core.metadata_store import SQLiteMetadataStore
-                    SQLiteMetadataStore.get_instance().save_dataset_metadata(
+                    catalog = SQLiteMetadataStore.get_instance()
+                    previous_catalog = catalog.get_dataset_metadata_row(final_name)
+                    catalog.save_dataset_metadata(
                         final_name, display_name or final_name, metadata, strict=True)
+                    catalog_written = True
                 self._conn.execute("COMMIT")
-            except Exception:
-                try:
-                    self._conn.execute("ROLLBACK")
-                except Exception as rollback_error:
-                    logger.warning(f"Rollback of the staged publish failed: {rollback_error}")
+            except Exception as publish_error:
+                rollback_error = self._rollback_publish()
+                if catalog_written:
+                    self._restore_catalog(final_name, previous_catalog)
+                if rollback_error is not None:
+                    self._publish_poisoned = True
+                    raise StagedPublishError(
+                        "The dataset could not be published and the change could "
+                        "not be undone, so this session cannot load another "
+                        "dataset. Restart the session to continue."
+                    ) from publish_error
                 raise
         staged_metadata = self._table_metadata.pop(staging_name, None)
         if staged_metadata is not None:
             # The published table carries its published name.
             staged_metadata["table_name"] = final_name
             self._table_metadata[final_name] = staged_metadata
+
+    def _rollback_publish(self) -> Optional[Exception]:
+        """Rolls the publish transaction back.
+
+        Returns the error when the rollback failed. A failed rollback leaves
+        the transaction aborted, so it is attempted a second time before the
+        engine gives up.
+        """
+        error: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                self._conn.execute("ROLLBACK")
+                return None
+            except Exception as rollback_error:
+                error = rollback_error
+                logger.error(
+                    f"Rollback of the staged publish failed (attempt {attempt + 1}): "
+                    f"{rollback_error}")
+        return error
+
+    def _restore_catalog(self, table_name: str,
+                         previous_row: Optional[Dict[str, Any]]) -> None:
+        """Puts the catalog entry back the way it was before the publish."""
+        try:
+            from core.metadata_store import SQLiteMetadataStore
+            SQLiteMetadataStore.get_instance().restore_dataset_metadata_row(
+                table_name, previous_row)
+        except Exception as restore_error:
+            logger.error(
+                f"Restoring the catalog entry for '{table_name}' failed: {restore_error}")
 
     def discard_staged_table(self, staging_name: str) -> None:
         """Removes a staged table and its catalog entry.
@@ -281,6 +350,13 @@ class DatabaseEngine:
         its rows and its metadata are not touched.
         """
         with self._query_lock:
+            try:
+                # A publish that failed to roll back leaves the transaction
+                # aborted. Clearing it first keeps the cleanup from failing
+                # with "current transaction is aborted".
+                self._conn.execute("ROLLBACK")
+            except Exception:
+                pass
             try:
                 self._conn.execute(f'DROP TABLE IF EXISTS "{staging_name}"')
             except Exception as cleanup_error:

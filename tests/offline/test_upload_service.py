@@ -20,6 +20,7 @@ from core.upload_service import (
     content_fingerprint,
     decide_upload,
     extension_of,
+    parse_upload,
     sanitize_display_name,
     table_name_for,
 )
@@ -240,3 +241,36 @@ def test_rejection_message_does_not_leak_markup_through_the_extension():
     assert "\n" not in message
     assert "#" not in message
     assert "[link]" not in message
+
+
+def test_a_column_with_a_missing_cell_stays_an_integer_column():
+    """A gapped integer column is parsed as an integer, not as a float.
+
+    A float column would already have lost the last digit of 9007199254740993
+    before the database ever saw the value.
+    """
+    frame = parse_upload(
+        "policies.csv",
+        b"policy_id,premium\nP001,9007199254740993\nP002,\n")
+    assert frame["premium"].dtype == "Int64"
+    assert int(frame["premium"].iloc[0]) == 9007199254740993
+
+
+def test_an_uploaded_big_int_keeps_its_value_in_the_database(engine):
+    """The uploaded value reaches the database unchanged."""
+    from core.tools.sql_tools import execute_duckdb_sql
+
+    frame = parse_upload(
+        "policies.csv",
+        b"policy_id,premium\nP001,9007199254740993\nP002,\n")
+    engine.register_dataframe(frame, "uploaded_policies")
+
+    schema = engine.get_table_schema("uploaded_policies")
+    premium = [column for column in schema if column["column_name"] == "premium"][0]
+    assert premium["column_type"] == "BIGINT", premium
+
+    result = engine.execute_sql_detailed("SELECT premium FROM uploaded_policies")
+    assert int(result.frame["premium"].iloc[0]) == 9007199254740993
+
+    message = execute_duckdb_sql("SELECT premium FROM uploaded_policies")
+    assert "9007199254740993" in message, message

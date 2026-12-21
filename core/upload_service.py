@@ -125,7 +125,11 @@ def _parse_csv(data: bytes) -> pd.DataFrame:
             "The uploaded CSV is not valid UTF-8 text. Re-save it as UTF-8 and upload it again.",
         ) from None
     try:
-        frame = pd.read_csv(io.StringIO(text))
+        # The nullable backend keeps a column with a missing cell an integer
+        # column. The default backend would make it a float column, and the
+        # value 9007199254740993 would already be wrong before the database
+        # ever saw it.
+        frame = pd.read_csv(io.StringIO(text), dtype_backend="numpy_nullable")
     except pd.errors.EmptyDataError:
         raise UploadRejected(
             "empty_table",
@@ -141,7 +145,9 @@ def _parse_csv(data: bytes) -> pd.DataFrame:
 
 def _parse_workbook(data: bytes, extension: str) -> pd.DataFrame:
     try:
-        frame = pd.read_excel(io.BytesIO(data))
+        # The nullable backend keeps a column with a missing cell an integer
+        # column, for the same reason the CSV reader uses it.
+        frame = pd.read_excel(io.BytesIO(data), dtype_backend="numpy_nullable")
     except ImportError as error:
         if "xlrd" in str(error).lower():
             raise UploadRejected(

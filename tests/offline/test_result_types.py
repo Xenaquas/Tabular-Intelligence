@@ -152,3 +152,78 @@ def test_a_registered_dataframe_keeps_its_integer_values(engine):
     result = engine.execute_sql_detailed("SELECT big FROM types_fixture")
     assert int(result.frame["big"].iloc[0]) == BIG
     assert result.frame["big"].dtype == "Int64"
+
+
+def test_the_message_shows_the_exact_nullable_bigint(engine):
+    """The message shows the exact value of a column that has a missing cell.
+
+    The nullable case is the one the review named: the table renderer used
+    to turn the column into a float and then into scientific notation.
+    """
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 9007199254740993::BIGINT AS big "
+               "UNION ALL SELECT NULL::BIGINT")
+    message = execute_duckdb_sql("SELECT big FROM types_fixture")
+    assert "9007199254740993" in message, message
+    assert "9.0072e+15" not in message, message
+    assert "9007199254740992" not in message, message
+
+
+def test_the_message_shows_the_exact_unsigned_value(engine):
+    """An unsigned value is not shortened to a rounded float either."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 18446744073709551615::UBIGINT AS u "
+               "UNION ALL SELECT NULL::UBIGINT")
+    message = execute_duckdb_sql("SELECT u FROM types_fixture")
+    assert "18446744073709551615" in message, message
+    assert "1.84467e+19" not in message, message
+
+
+def test_the_message_shows_the_exact_decimal(engine):
+    """A decimal keeps every digit in the message."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 123456789012345678.99::DECIMAL(38,2) AS d "
+               "UNION ALL SELECT NULL::DECIMAL(38,2)")
+    message = execute_duckdb_sql("SELECT d FROM types_fixture")
+    assert "123456789012345678.99" in message, message
+    assert "1.23457e+17" not in message, message
+
+
+def test_the_message_shows_a_missing_value_as_an_empty_cell(engine):
+    """A missing value stays missing in the message."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 9007199254740993::BIGINT AS big "
+               "UNION ALL SELECT NULL::BIGINT")
+    message = execute_duckdb_sql("SELECT big FROM types_fixture")
+    assert "nan" not in message.lower(), message
+    assert "<NA>" not in message, message
+
+
+def test_the_message_shows_a_float_with_its_own_digits(engine):
+    """A float is shown with the digits it has, not with six."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 0.123456789012345::DOUBLE AS f")
+    message = execute_duckdb_sql("SELECT f FROM types_fixture")
+    assert "0.123456789012345" in message, message
+
+
+def test_a_timestamp_with_a_zone_keeps_its_offset(engine):
+    """A TIMESTAMPTZ keeps its time zone instead of becoming a naive value."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT "
+               "TIMESTAMPTZ '2026-12-21 10:00:00+02:00' AS ts")
+    result = engine.execute_sql_detailed("SELECT ts FROM types_fixture")
+    value = result.frame["ts"].iloc[0]
+    assert value.tzinfo is not None, f"the offset was dropped: {value!r}"
+    # DuckDB stores the instant, so the value is the same moment in time.
+    assert value == pd.Timestamp("2026-12-21 10:00:00+02:00")
+
+
+def test_a_hugeint_keeps_every_digit(engine):
+    """A HUGEINT keeps its value; DuckDB hands it over as a decimal."""
+    make_table(engine,
+               "CREATE TABLE types_fixture AS SELECT 9007199254740993::HUGEINT AS h "
+               "UNION ALL SELECT NULL::HUGEINT")
+    result = engine.execute_sql_detailed("SELECT h FROM types_fixture")
+    value = result.frame["h"].iloc[0]
+    assert int(value) == BIG, f"the value became {value!r}"

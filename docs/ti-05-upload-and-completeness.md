@@ -232,7 +232,7 @@ DuckDB types:
 | `BIGINT` with nulls | `Int64` | yes, no float widening |
 | `UBIGINT` without nulls | `uint64` | yes |
 | `UBIGINT` with nulls | `UInt64` | yes |
-| `HUGEINT` | `object` (Python integers) | yes |
+| `HUGEINT` | `object` (exact decimals; DuckDB maps a `HUGEINT` to a 128 bit decimal) | yes |
 | `DECIMAL(p,s)` | `object` (exact decimals) | yes |
 | `TIMESTAMP` | `datetime64[us]` | yes |
 | `TIMESTAMP_NS` | `datetime64[ns]` | yes, nanoseconds kept |
@@ -274,12 +274,46 @@ previous semantic index stay active, only the staged artifacts are removed,
 and a retry works. A same-name replacement and a different-name replacement
 are both covered.
 
+The catalog is a separate store, so it cannot take part in the database
+transaction. Its previous row is therefore captured before the write and put
+back when the publish fails, so the catalog never describes a dataset that
+was not published. A rollback that itself fails is not swallowed: it is
+raised as a `StagedPublishError`, and the engine refuses to publish another
+dataset instead of writing a second one on top of a state it does not know.
+
+
+## Third review round: what the first round missed
+
+An independent adversarial review of the round-3 diff returned a verdict of
+FAIL against two of the hard requirements. The frame was exact, but the exact
+value did not survive every surface, and the publish was not atomic in every
+failure path. All of it is fixed in the head after this round.
+
+| Finding | Severity | What happened | Fix |
+|---|---|---|---|
+| The SQL tool message rounded the exact values | blocker | `df.to_markdown()` handed the nullable extension dtypes to the table renderer, which fell back to six significant digits: `9007199254740993` was shown as `9.0072e+15`, an unsigned value as `1.84467e+19` and a decimal as `1.23457e+17` | `safe_df_to_markdown` renders the integers, the booleans and the decimals as their own text and tells the renderer not to parse that text back into a number |
+| The upload path lost the value before the database saw it | blocker | `pd.read_csv` inferred the types: a column with `9007199254740993` and a missing cell became a float column, so the value was already `9007199254740992.0` and the column was registered as `DOUBLE` | the CSV and the workbook readers use the nullable backend, so a gapped integer column stays an integer column and is registered as `BIGINT` |
+| The catalog write was outside the database transaction | major | the metadata was committed to SQLite before the database commit, so a failing commit left the catalog describing the new dataset while the live table still held the old rows | the catalog row is captured before the write and restored when the publish fails |
+| A failing rollback was swallowed | major | the error was logged and the publish continued, which left the table replaced but not published, and every later operation on the engine failed | the rollback is attempted twice, the failure is raised as a `StagedPublishError`, and the engine refuses further publishes instead of writing a second dataset on top of an unknown state |
+| The message-level test could not catch the first two | major (test gap) | the test built a column without a missing cell, so the renderer handled it exactly | the tests now assert the message for a nullable column, and the upload path is asserted from the file to the database |
+| A failed chart left the earlier chart on the canvas | minor | the chart of an earlier request stayed registered, so an answer could show a chart that did not belong to it | a chart request clears the canvas first, so a request that fails leaves no chart |
+| A failing catalog write aborted the interface | minor | the bootstrap load was not guarded | the two bootstrap loads are guarded, so the interface starts even when the catalog cannot be written |
+| A timestamp with a zone lost its offset | minor | the value became a naive timestamp | a timestamp with a zone keeps its offset |
+| The `HUGEINT` row of the table above was wrong | minor | DuckDB maps a `HUGEINT` to a 128 bit decimal, so the value is an exact decimal and not a Python integer | the table and the comment are corrected, and a test pins the value |
+
+The first round of this slice passed the review that looked at the frame. The
+review that looked at the message, at the upload path and at the failure paths
+did not. The values are therefore now asserted at the surface where they are
+actually shown, not only where they are stored.
+
 ### Mutation control
 
 The new regression tests were run against the pre-fix head `8d1b84f` in the
-disposable copy: 15 of them fail there and pass on the fixed tree - 5 type
-tests, 7 chart tests and 3 upload atomicity tests. They are not assertions
-that would pass either way.
+disposable copy: 25 of them fail there and pass on the fixed tree - 11 type
+tests, 8 chart tests, 2 upload parse tests and 4 upload interface tests. The
+staged publish test file cannot even be imported there, because the staged
+publish does not exist on that head. They are not assertions that would pass either
+way.
 
 ## Recheck of the resource questions
 
@@ -296,15 +330,16 @@ Linux, Python 3.12.16, dependencies installed from the committed `uv.lock`.
 
 | Command | Result | Exit |
 |---|---|---|
-| `pytest -q` on this branch | 173 passed, 2 skipped, 3 xfailed | 0 |
+| `pytest -q` on this branch | 187 passed, 2 skipped, 3 xfailed | 0 |
 | `pytest -q` on base `3d9e188` | 47 passed, 2 skipped, 4 xfailed | 0 |
 | `pytest --runxfail tests/offline/test_known_limitations.py` | 3 failed | 1 |
-| `python scripts/check_baseline.py` | 48 sources compiled, 41 modules imported, sockets blocked | 0 |
+| `python scripts/check_baseline.py` | 50 sources compiled, 41 modules imported, sockets blocked | 0 |
 
-New coverage: 25 upload-service tests, 10 upload-review tests, 18 Streamlit
-AppTest upload tests (8 of them about the atomic publish), 19 chart-provenance tests,
-12 type-preservation tests, 9 resource-bound tests, 3 bounded-memory tests, 18
-completeness tests and 10 statistics-value tests.
+New coverage: 27 upload-service tests, 10 upload-review tests, 19 Streamlit
+AppTest upload tests (8 of them about the atomic publish), 20 chart-provenance
+tests, 19 type-preservation tests, 3 staged-publish tests, 9 resource-bound
+tests, 3 bounded-memory tests, 18 completeness tests and 10 statistics-value
+tests.
 
 The AppTest file lifts the socket guard for the duration of the test because
 AppTest needs a local socket pair for its event loop. Every HTTP call and every
