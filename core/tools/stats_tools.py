@@ -7,6 +7,7 @@ try:
 except ImportError:
     SCIPY_AVAILABLE = False
 from core.db_engine import DatabaseEngine
+from core.sql_policy import identifier
 from core.tools.artifact_store import ArtifactStore, safe_df_to_markdown
 
 try:
@@ -37,7 +38,7 @@ def _complete_case_filter(columns: List[str]) -> str:
     """Builds the filter that keeps only rows where every column is present."""
     if not columns:
         return "TRUE"
-    return " AND ".join(f"{column} IS NOT NULL" for column in columns)
+    return " AND ".join(f"{identifier(column)} IS NOT NULL" for column in columns)
 
 
 def _completeness_note(row_count: int) -> str:
@@ -76,17 +77,17 @@ def _pair_correlation(engine: DatabaseEngine, table_name: str, column_a: str,
         sql = f"""
             WITH ranked AS (
                 SELECT
-                    (rank() OVER (ORDER BY {column_a}) + count(*) OVER (ORDER BY {column_a})) / 2.0 AS rank_a,
-                    (rank() OVER (ORDER BY {column_b}) + count(*) OVER (ORDER BY {column_b})) / 2.0 AS rank_b
-                FROM {table_name}
+                    (rank() OVER (ORDER BY {identifier(column_a)}) + count(*) OVER (ORDER BY {identifier(column_a)})) / 2.0 AS rank_a,
+                    (rank() OVER (ORDER BY {identifier(column_b)}) + count(*) OVER (ORDER BY {identifier(column_b)})) / 2.0 AS rank_b
+                FROM {identifier(table_name)}
                 WHERE {where_clause}
             )
             SELECT corr(rank_a, rank_b) AS correlation, count(*) AS observations FROM ranked
         """
     else:
         sql = f"""
-            SELECT corr({column_a}, {column_b}) AS correlation, count(*) AS observations
-            FROM {table_name}
+            SELECT corr({identifier(column_a)}, {identifier(column_b)}) AS correlation, count(*) AS observations
+            FROM {identifier(table_name)}
             WHERE {where_clause}
         """
     frame, error = engine.execute_aggregate(sql)
@@ -129,6 +130,9 @@ def calculate_correlation_matrix(table_name: str, method: str = "pearson") -> st
         np.full((len(numeric_columns), len(numeric_columns)), np.nan),
         index=numeric_columns, columns=numeric_columns, dtype=float)
     np.fill_diagonal(matrix.values, 1.0)
+
+    if len(numeric_columns) > 12:
+        return "Correlation supports up to 12 numeric columns per request."
 
     for i, column_a in enumerate(numeric_columns):
         for j in range(i + 1, len(numeric_columns)):
@@ -206,13 +210,13 @@ def detect_outliers_iqr_zscore(table_name: str, column_name: str, method: str = 
     store.add_trace("Stats Agent", "Outlier Detection", f"Testing column {column_name} using {method}")
 
     summary_sql = f"""
-        SELECT count({column_name}) AS observations,
-               quantile_cont({column_name}, 0.25) AS q1,
-               quantile_cont({column_name}, 0.75) AS q3,
-               avg({column_name}) AS mean_value,
-               stddev_samp({column_name}) AS std_value
-        FROM {table_name}
-        WHERE {column_name} IS NOT NULL
+        SELECT count({identifier(column_name)}) AS observations,
+               quantile_cont({identifier(column_name)}, 0.25) AS q1,
+               quantile_cont({identifier(column_name)}, 0.75) AS q3,
+               avg({identifier(column_name)}) AS mean_value,
+               stddev_samp({identifier(column_name)}) AS std_value
+        FROM {identifier(table_name)}
+        WHERE {identifier(column_name)} IS NOT NULL
     """
     summary, error = engine.execute_aggregate(summary_sql)
     if error:
@@ -232,33 +236,35 @@ def detect_outliers_iqr_zscore(table_name: str, column_name: str, method: str = 
             return f"Standard deviation is 0; no outliers present in `{column_name}`."
         lower_bound = mean_val - (threshold * std_val)
         upper_bound = mean_val + (threshold * std_val)
-        condition = f"abs({column_name} - {mean_val}) / {std_val} > {threshold}"
+        condition = f"abs({identifier(column_name)} - ?) / ? > ?"
+        bounds = [mean_val, std_val, threshold]
         metric_desc = f"Z-score threshold = {threshold} (Mean: {mean_val:.2f}, Std: {std_val:.2f})"
     else:
         iqr = q3 - q1
         lower_bound = q1 - (threshold * iqr)
         upper_bound = q3 + (threshold * iqr)
-        condition = f"({column_name} < {lower_bound} OR {column_name} > {upper_bound})"
+        condition = f"({identifier(column_name)} < ? OR {identifier(column_name)} > ?)"
+        bounds = [lower_bound, upper_bound]
         metric_desc = f"IQR threshold = {threshold}*IQR (Q1={q1:.2f}, Q3={q3:.2f}, IQR={iqr:.2f})"
 
     count_sql = f"""
-        SELECT count(*) AS outliers FROM {table_name}
-        WHERE {column_name} IS NOT NULL AND {condition}
+        SELECT count(*) AS outliers FROM {identifier(table_name)}
+        WHERE {identifier(column_name)} IS NOT NULL AND {condition}
     """
-    counted, error = engine.execute_aggregate(count_sql)
+    counted, error = engine.execute_aggregate(count_sql, parameters=bounds)
     if error:
         return f"Error retrieving column data: {error}"
     outlier_count = int(counted.iloc[0]["outliers"])
     outlier_pct = (outlier_count / total_count) * 100.0
 
     low_result = engine.execute_sql_detailed(
-        f"SELECT {column_name} AS extreme FROM {table_name} "
-        f"WHERE {column_name} IS NOT NULL AND {condition} AND {column_name} < {lower_bound} "
-        f"ORDER BY {column_name} ASC LIMIT 3")
+        f"SELECT {identifier(column_name)} AS extreme FROM {identifier(table_name)} "
+        f"WHERE {identifier(column_name)} IS NOT NULL AND {condition} AND {identifier(column_name)} < ? "
+        f"ORDER BY {identifier(column_name)} ASC LIMIT 3", parameters=[*bounds, lower_bound])
     high_result = engine.execute_sql_detailed(
-        f"SELECT {column_name} AS extreme FROM {table_name} "
-        f"WHERE {column_name} IS NOT NULL AND {condition} AND {column_name} > {upper_bound} "
-        f"ORDER BY {column_name} DESC LIMIT 3")
+        f"SELECT {identifier(column_name)} AS extreme FROM {identifier(table_name)} "
+        f"WHERE {identifier(column_name)} IS NOT NULL AND {condition} AND {identifier(column_name)} > ? "
+        f"ORDER BY {identifier(column_name)} DESC LIMIT 3", parameters=[*bounds, upper_bound])
     # The extreme values keep their own type: a large integer would
     # lose its last digit when it is turned into a float.
     top_low = (low_result.frame["extreme"].tolist()
@@ -306,7 +312,7 @@ def calculate_distribution_stats(table_name: str, column_name: str) -> str:
     engine = DatabaseEngine.get_instance()
     stats_sql = f"""
         WITH base AS (
-            SELECT {column_name} AS value FROM {table_name} WHERE {column_name} IS NOT NULL
+            SELECT {identifier(column_name)} AS value FROM {identifier(table_name)} WHERE {identifier(column_name)} IS NOT NULL
         ), moments AS (
             SELECT
                 count(*) AS observations,
@@ -414,47 +420,47 @@ def calculate_growth_metrics(table_name: str, time_column: str, metric_column: s
         query = f"""
         WITH aggregated AS (
             SELECT
-                {group_by_column},
-                {time_column},
-                SUM({metric_column}) AS total_metric
-            FROM {table_name}
-            WHERE {time_column} IS NOT NULL
-            GROUP BY {group_by_column}, {time_column}
+                {identifier(group_by_column)},
+                {identifier(time_column)},
+                SUM({identifier(metric_column)}) AS total_metric
+            FROM {identifier(table_name)}
+            WHERE {identifier(time_column)} IS NOT NULL
+            GROUP BY {identifier(group_by_column)}, {identifier(time_column)}
         )
         SELECT
-            {group_by_column},
-            {time_column},
+            {identifier(group_by_column)},
+            {identifier(time_column)},
             total_metric,
-            LAG(total_metric) OVER (PARTITION BY {group_by_column} ORDER BY {time_column}) AS prev_metric,
+            LAG(total_metric) OVER (PARTITION BY {identifier(group_by_column)} ORDER BY {identifier(time_column)}) AS prev_metric,
             ROUND(
-                (total_metric - LAG(total_metric) OVER (PARTITION BY {group_by_column} ORDER BY {time_column})) * 100.0 /
-                NULLIF(LAG(total_metric) OVER (PARTITION BY {group_by_column} ORDER BY {time_column}), 0),
+                (total_metric - LAG(total_metric) OVER (PARTITION BY {identifier(group_by_column)} ORDER BY {identifier(time_column)})) * 100.0 /
+                NULLIF(LAG(total_metric) OVER (PARTITION BY {identifier(group_by_column)} ORDER BY {identifier(time_column)}), 0),
                 2
             ) AS growth_pct
         FROM aggregated
-        ORDER BY {group_by_column}, {time_column};
+        ORDER BY {identifier(group_by_column)}, {identifier(time_column)};
         """
     else:
         query = f"""
         WITH aggregated AS (
             SELECT
-                {time_column},
-                SUM({metric_column}) AS total_metric
-            FROM {table_name}
-            WHERE {time_column} IS NOT NULL
-            GROUP BY {time_column}
+                {identifier(time_column)},
+                SUM({identifier(metric_column)}) AS total_metric
+            FROM {identifier(table_name)}
+            WHERE {identifier(time_column)} IS NOT NULL
+            GROUP BY {identifier(time_column)}
         )
         SELECT
-            {time_column},
+            {identifier(time_column)},
             total_metric,
-            LAG(total_metric) OVER (ORDER BY {time_column}) AS prev_metric,
+            LAG(total_metric) OVER (ORDER BY {identifier(time_column)}) AS prev_metric,
             ROUND(
-                (total_metric - LAG(total_metric) OVER (ORDER BY {time_column})) * 100.0 /
-                NULLIF(LAG(total_metric) OVER (ORDER BY {time_column}), 0),
+                (total_metric - LAG(total_metric) OVER (ORDER BY {identifier(time_column)})) * 100.0 /
+                NULLIF(LAG(total_metric) OVER (ORDER BY {identifier(time_column)}), 0),
                 2
             ) AS growth_pct
         FROM aggregated
-        ORDER BY {time_column};
+        ORDER BY {identifier(time_column)};
         """
 
     result = engine.execute_sql_detailed(query)

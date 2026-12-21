@@ -17,17 +17,20 @@ except ImportError:
     def tool(func):
         return func
 
-_semantic_index_instance: Optional[SemanticValueIndex] = None
-
 def get_semantic_index() -> SemanticValueIndex:
-    global _semantic_index_instance
-    if _semantic_index_instance is None:
-        _semantic_index_instance = SemanticValueIndex()
-    return _semantic_index_instance
+    from core.session import current_session
+
+    index = current_session().semantic_index
+    if index is None:
+        raise RuntimeError("No semantic index is active for this session.")
+    return index
+
 
 def set_semantic_index(index: SemanticValueIndex):
-    global _semantic_index_instance
-    _semantic_index_instance = index
+    from core.session import current_session
+
+    current_session().semantic_index = index
+
 
 @tool
 def lookup_categorical_entity(query_term: str) -> str:

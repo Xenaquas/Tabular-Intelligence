@@ -75,7 +75,7 @@ importlib.import_module(sys.argv[1])
     "core.agents.stats_agent", "core.agents.supervisor", "core.tools.artifact_store",
     "core.tools.profiling_tools", "core.tools.sql_tools", "core.tools.stats_tools",
     "core.tools.viz_tools", "test_verification", "test_bedrock_integration",
-    "demo_live_swarm",
+    "demo_live_swarm", "core.session", "core.sql_policy",
 ])
 def test_active_imports_do_not_construct_clients(name):
     result = _guarded_import(name)

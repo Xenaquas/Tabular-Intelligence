@@ -1,4 +1,6 @@
 import time
+from contextlib import contextmanager
+from uuid import uuid4
 
 import duckdb
 import pyarrow as pa
@@ -7,6 +9,7 @@ import pandas as pd
 from dataclasses import dataclass
 from typing import Dict, Any, Iterator, List, Optional, Tuple
 from config import logger
+from core.sql_policy import SQLPolicyError, identifier, validate_sql
 
 # Resource budgets. The retrieval limit bounds the rows that are materialized in
 # the process; the complete-column budget bounds the reads that a statistic
@@ -15,6 +18,18 @@ DEFAULT_QUERY_TIMEOUT_S = 30.0
 DEFAULT_ROW_LIMIT = 5000
 COMPLETE_COLUMN_ROW_BUDGET = 250_000
 COMPLETE_COLUMN_CHUNK_ROWS = 50_000
+_ANALYTICS_SLOTS = threading.BoundedSemaphore(2)
+_ENGINE_CONFIG = {
+    "enable_external_access": "false",
+    "autoload_known_extensions": "false",
+    "autoinstall_known_extensions": "false",
+    "allow_unsigned_extensions": "false",
+    "python_enable_replacements": "false",
+    "lock_configuration": "true",
+    "threads": "2",
+    "memory_limit": "256MB",
+    "max_temp_directory_size": "0B",
+}
 
 
 def _series_from_arrow(array, arrow_type):
@@ -112,15 +127,18 @@ class QueryResult:
 
 class DatabaseEngine:
     """
-    Process-wide DuckDB engine with serialized queries and dataframe registration.
-    SQL restrictions and per-user isolation are not implemented in this baseline.
+    Session-owned DuckDB engine with guarded analytical execution.
     """
-    _instance = None
-    _lock = threading.Lock()
 
-    def __init__(self, db_path: str = ":memory:"):
+    def __init__(self, db_path: str = ":memory:", *, catalog=None):
+        self._catalog = catalog
         self.db_path = db_path
-        self._conn = duckdb.connect(database=db_path)
+        if db_path != ":memory:":
+            raise ValueError("Analytical catalogs must be in memory.")
+        self._conn = duckdb.connect(database=db_path, config=_ENGINE_CONFIG)
+        self._approved_tables = set()
+        self._staged_tables = set()
+        self._closed = False
         self._query_lock = threading.Lock()
         self._table_metadata: Dict[str, Dict[str, Any]] = {}
         # A publish that could not be rolled back leaves the engine in an
@@ -131,10 +149,9 @@ class DatabaseEngine:
 
     @classmethod
     def get_instance(cls) -> "DatabaseEngine":
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+        from core.session import current_session
+
+        return current_session().engine
 
     def register_dataframe(self, df: pd.DataFrame, table_name: str,
                            persist_metadata: bool = True) -> Dict[str, Any]:
@@ -166,9 +183,17 @@ class DatabaseEngine:
 
             
             # Register in DuckDB
-            self._conn.register(f"{table_name}_df_view", clean_df)
-            self._conn.execute(f"CREATE OR REPLACE TABLE {table_name} AS SELECT * FROM {table_name}_df_view")
-            self._conn.unregister(f"{table_name}_df_view")
+            table = identifier(table_name)
+            if not persist_metadata and any(
+                table_name.casefold() == name.casefold() for name in self._approved_tables
+            ):
+                raise StagedPublishError("Staging must use a separate table name.")
+            view = f"ingest_{uuid4().hex}"
+            self._conn.register(view, clean_df)
+            try:
+                self._conn.execute(f"CREATE OR REPLACE TABLE {table} AS SELECT * FROM {identifier(view)}")
+            finally:
+                self._conn.unregister(view)
 
             
             row_count = len(clean_df)
@@ -192,18 +217,23 @@ class DatabaseEngine:
             
             # Persist metadata to SQLite
             if persist_metadata:
+                self._approved_tables.add(table_name)
                 try:
-                    from core.metadata_store import SQLiteMetadataStore
-                    SQLiteMetadataStore.get_instance().save_dataset_metadata(table_name, table_name, metadata)
+                    if self._catalog is not None:
+                        self._catalog.save_dataset_metadata(table_name, table_name, metadata)
                 except Exception as e:
                     logger.debug(f"SQLite metadata save notice: {e}")
+
+            else:
+                self._staged_tables.add(table_name)
 
             logger.info(f"Registered table '{table_name}' with {row_count} rows and {col_count} columns ({memory_mb} MB) [DuckDB + SQLite]")
             return metadata
 
 
     def execute_sql_detailed(self, query: str, max_rows: Optional[int] = DEFAULT_ROW_LIMIT,
-                             timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> QueryResult:
+                             timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S,
+                             *, parameters=None) -> QueryResult:
         '''
         Executes a SQL query and reports whether the returned row set is complete.
 
@@ -212,23 +242,15 @@ class DatabaseEngine:
         the limit hides rows the exact total is unknown and is reported as
         unknown: the count is never obtained by fetching everything.
         '''
-        with self._query_lock:
-            started = time.monotonic()
-            # A limit of None means the default retrieval limit. There is no
-            # unbounded path: the whole result is never fetched, because an
-            # exact total must never be obtained by reading everything.
-            limit = DEFAULT_ROW_LIMIT if max_rows is None else max_rows
-            try:
-                # Whitespace trimming only; this is not SQL validation.
-                clean_query = query.strip().rstrip(';')
-                logger.info(f'Executing DuckDB SQL: {clean_query}')
-
-                frame, overflowed = self._read_bounded(clean_query, limit)
-                elapsed = time.monotonic() - started
-                if timeout_s is not None and elapsed > timeout_s:
-                    err_msg = f'Query exceeded the {timeout_s:g}s time budget.'
-                    logger.warning(err_msg)
-                    return QueryResult(frame=None, error=err_msg, row_limit=limit)
+        limit = DEFAULT_ROW_LIMIT if max_rows is None else max_rows
+        try:
+            if type(limit) is not int or not 1 <= limit <= DEFAULT_ROW_LIMIT:
+                raise SQLPolicyError("Invalid retrieval limit.")
+            with self._analytical_read(query, timeout_s):
+                if parameters is None:
+                    frame, overflowed = self._read_bounded(query, limit)
+                else:
+                    frame, overflowed = self._read_bounded(query, limit, parameters)
 
                 if overflowed:
                     logger.warning(
@@ -250,14 +272,74 @@ class DatabaseEngine:
                     truncated=False,
                     row_limit=limit,
                 )
-            except duckdb.Error as e:
-                err_msg = f'DuckDB Error: {type(e).__name__}: {str(e)}'
-                logger.error(f'SQL Execution Failed: {err_msg}\nQuery was:\n{query}')
-                return QueryResult(frame=None, error=err_msg, row_limit=limit)
-            except Exception as e:
-                err_msg = f'Execution Error: {type(e).__name__}: {str(e)}'
-                logger.error(f'SQL Unexpected Error: {err_msg}\nQuery was:\n{query}')
-                return QueryResult(frame=None, error=err_msg, row_limit=limit)
+        except (SQLPolicyError, ResourceBudgetExceeded) as error:
+            return QueryResult(frame=None, error=str(error), row_limit=limit)
+        except Exception as error:
+            logger.warning("Analytical query failed (%s)", type(error).__name__)
+            return QueryResult(frame=None, error="Analytical query failed.", row_limit=limit)
+
+    @contextmanager
+    def _analytical_read(self, query, timeout_s):
+        timeout = DEFAULT_QUERY_TIMEOUT_S if timeout_s is None else timeout_s
+        if not isinstance(timeout, (int, float)) or not 0 < timeout <= DEFAULT_QUERY_TIMEOUT_S:
+            raise SQLPolicyError("Invalid query deadline.")
+        if not self._query_lock.acquire(blocking=False):
+            raise ResourceBudgetExceeded("An operation is already running in this session.")
+        try:
+            if self._closed or self._publish_poisoned:
+                raise SQLPolicyError("This analytical catalog is unavailable.")
+            if not _ANALYTICS_SLOTS.acquire(blocking=False):
+                raise ResourceBudgetExceeded("Analytical capacity is in use. Retry shortly.")
+            expired = threading.Event()
+
+            def interrupt():
+                expired.set()
+                self._conn.interrupt()
+
+            timer = threading.Timer(timeout, interrupt)
+            begun = False
+            try:
+                self._conn.execute("BEGIN TRANSACTION READ ONLY")
+                begun = True
+                timer.start()
+                try:
+                    validate_sql(self._conn, query, self._approved_tables)
+                    if expired.is_set():
+                        raise ResourceBudgetExceeded("The analytical query exceeded its deadline.")
+                    yield
+                except Exception:
+                    if not expired.is_set():
+                        raise
+                if expired.is_set():
+                    raise ResourceBudgetExceeded("The analytical query exceeded its deadline.")
+            finally:
+                try:
+                    timer.cancel()
+                    if timer.ident is not None:
+                        timer.join()
+                    if begun:
+                        self._conn.execute("ROLLBACK")
+                except duckdb.Error:
+                    self._publish_poisoned = True
+                    raise
+                finally:
+                    _ANALYTICS_SLOTS.release()
+        finally:
+            self._query_lock.release()
+
+    def cancel(self):
+        if not self._closed:
+            self._conn.interrupt()
+
+    def close(self):
+        self.cancel()
+        with self._query_lock:
+            if not self._closed:
+                self._closed = True
+                self._conn.close()
+                self._approved_tables.clear()
+                self._staged_tables.clear()
+                self._table_metadata.clear()
 
     def publish_staged_table(self, staging_name: str, final_name: str,
                               display_name: Optional[str] = None,
@@ -275,6 +357,8 @@ class DatabaseEngine:
         the write and restored when the publish fails.
         """
         with self._query_lock:
+            if staging_name not in self._staged_tables or final_name in self._staged_tables:
+                raise StagedPublishError("The requested table is not eligible for publishing.")
             if self._publish_poisoned:
                 raise StagedPublishError(
                     "This session cannot publish another dataset: an earlier "
@@ -285,11 +369,10 @@ class DatabaseEngine:
             catalog_written = False
             self._conn.execute("BEGIN TRANSACTION")
             try:
-                self._conn.execute(f'DROP TABLE IF EXISTS "{final_name}"')
-                self._conn.execute(f'ALTER TABLE "{staging_name}" RENAME TO "{final_name}"')
-                if metadata is not None:
-                    from core.metadata_store import SQLiteMetadataStore
-                    catalog = SQLiteMetadataStore.get_instance()
+                self._conn.execute(f"DROP TABLE IF EXISTS {identifier(final_name)}")
+                self._conn.execute(f"ALTER TABLE {identifier(staging_name)} RENAME TO {identifier(final_name)}")
+                if metadata is not None and self._catalog is not None:
+                    catalog = self._catalog
                     previous_catalog = catalog.get_dataset_metadata_row(final_name)
                     catalog.save_dataset_metadata(
                         final_name, display_name or final_name, metadata, strict=True)
@@ -307,11 +390,12 @@ class DatabaseEngine:
                         "dataset. Restart the session to continue."
                     ) from publish_error
                 raise
-        staged_metadata = self._table_metadata.pop(staging_name, None)
-        if staged_metadata is not None:
-            # The published table carries its published name.
-            staged_metadata["table_name"] = final_name
-            self._table_metadata[final_name] = staged_metadata
+            self._staged_tables.discard(staging_name)
+            self._approved_tables.add(final_name)
+            staged_metadata = self._table_metadata.pop(staging_name, None)
+            if staged_metadata is not None:
+                staged_metadata["table_name"] = final_name
+                self._table_metadata[final_name] = staged_metadata
 
     def _rollback_publish(self) -> Optional[Exception]:
         """Rolls the publish transaction back.
@@ -336,8 +420,7 @@ class DatabaseEngine:
                          previous_row: Optional[Dict[str, Any]]) -> None:
         """Puts the catalog entry back the way it was before the publish."""
         try:
-            from core.metadata_store import SQLiteMetadataStore
-            SQLiteMetadataStore.get_instance().restore_dataset_metadata_row(
+            self._catalog.restore_dataset_metadata_row(
                 table_name, previous_row)
         except Exception as restore_error:
             logger.error(
@@ -350,6 +433,8 @@ class DatabaseEngine:
         its rows and its metadata are not touched.
         """
         with self._query_lock:
+            if staging_name not in self._staged_tables:
+                return
             try:
                 # A publish that failed to roll back leaves the transaction
                 # aborted. Clearing it first keeps the cleanup from failing
@@ -358,24 +443,25 @@ class DatabaseEngine:
             except Exception:
                 pass
             try:
-                self._conn.execute(f'DROP TABLE IF EXISTS "{staging_name}"')
+                self._conn.execute(f"DROP TABLE IF EXISTS {identifier(staging_name)}")
             except Exception as cleanup_error:
                 logger.warning(f"Cleanup of the staged table '{staging_name}' failed: {cleanup_error}")
+            self._staged_tables.discard(staging_name)
             self._table_metadata.pop(staging_name, None)
             try:
-                from core.metadata_store import SQLiteMetadataStore
-                SQLiteMetadataStore.get_instance().delete_dataset_metadata(staging_name)
+                if self._catalog is not None:
+                    self._catalog.delete_dataset_metadata(staging_name)
             except Exception as cleanup_error:
                 logger.debug(f"Staged metadata cleanup notice: {cleanup_error}")
 
     def execute_aggregate(self, aggregate_sql: str,
-                           timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+                           timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S, *, parameters=None) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
         '''Executes an aggregate query that has to collapse to a single row.
 
         The aggregate is computed by DuckDB over the complete table, so the
         value is exact while the result stays bounded to one row.
         '''
-        result = self.execute_sql_detailed(aggregate_sql, max_rows=1, timeout_s=timeout_s)
+        result = self.execute_sql_detailed(aggregate_sql, max_rows=1, timeout_s=timeout_s, parameters=parameters)
         if result.error:
             return None, result.error
         if result.frame is None:
@@ -395,7 +481,9 @@ class DatabaseEngine:
         would be exceeded, so a caller that needs a complete column fails safely
         instead of growing without bound.
         '''
-        with self._query_lock:
+        if not 1 <= max_total_rows <= COMPLETE_COLUMN_ROW_BUDGET or not 1 <= chunk_size <= COMPLETE_COLUMN_CHUNK_ROWS:
+            raise SQLPolicyError("Invalid complete result budget.")
+        with self._analytical_read(query, timeout_s):
             yield from self._read_stream(query, max_total_rows, timeout_s, chunk_size)
 
     def read_complete_column(self, query: str,
@@ -405,8 +493,7 @@ class DatabaseEngine:
 
         Raises ResourceBudgetExceeded when the budget is exceeded.
         '''
-        with self._query_lock:
-            chunks = list(self._read_stream(query, max_total_rows, timeout_s, COMPLETE_COLUMN_CHUNK_ROWS))
+        chunks = list(self.stream_rows(query, max_total_rows, timeout_s))
         if not chunks:
             return pd.DataFrame()
         return pd.concat(chunks, ignore_index=True)
@@ -442,7 +529,7 @@ class DatabaseEngine:
             yield self._frame_from_arrow_columns(
                 pa.Table.from_batches([batch], schema=schema))
 
-    def _read_bounded(self, query: str, limit: int) -> Tuple[pd.DataFrame, bool]:
+    def _read_bounded(self, query: str, limit: int, parameters=None) -> Tuple[pd.DataFrame, bool]:
         '''Reads at most limit rows and reports whether more existed.
 
         The read asks the cursor for one batch of limit + 1 rows, so an
@@ -451,7 +538,10 @@ class DatabaseEngine:
         BIGINT does not become a float, and a DECIMAL does not lose its
         trailing digits.
         '''
-        self._conn.execute(query)
+        if parameters is None:
+            self._conn.execute(query)
+        else:
+            self._conn.execute(query, parameters)
         reader = self._conn.to_arrow_reader(limit + 1)
         schema = reader.schema
         batch = next(iter(reader), None)
@@ -500,7 +590,7 @@ class DatabaseEngine:
         """
         Executes a SQL query against the in-memory DuckDB instance.
         Returns a tuple of (result_dataframe, error_message).
-        On error, returns None and the detailed traceback string for agent self-healing.
+        On error, returns None and an explanation suitable for display.
         """
         result = self.execute_sql_detailed(query, max_rows=max_rows)
         return result.frame, result.error
@@ -508,7 +598,7 @@ class DatabaseEngine:
     def _get_table_schema_internal(self, table_name: str) -> List[Dict[str, str]]:
         """Internal helper to query table schema directly from DuckDB."""
         try:
-            desc_df = self._conn.execute(f"DESCRIBE {table_name}").fetchdf()
+            desc_df = self._conn.execute(f"DESCRIBE {identifier(table_name)}").fetchdf()
             schema_list = []
             for _, row in desc_df.iterrows():
                 schema_list.append({
@@ -524,20 +614,20 @@ class DatabaseEngine:
     def get_table_schema(self, table_name: str) -> List[Dict[str, str]]:
         """Public thread-safe method to get column name and type list."""
         with self._query_lock:
-            return self._get_table_schema_internal(table_name)
+            return self._get_table_schema_internal(table_name) if table_name in self._approved_tables else []
 
     def get_table_schema_ddl(self, table_name: str) -> str:
         """
         Generates a clean DDL-like schema definition with sample values for LLM prompting.
         """
         with self._query_lock:
-            cols = self._get_table_schema_internal(table_name)
+            cols = self._get_table_schema_internal(table_name) if table_name in self._approved_tables else []
             if not cols:
                 return f"-- Table '{table_name}' does not exist or has no columns."
             
-            sample_df = self._fetch_frame(f"SELECT * FROM {table_name} LIMIT 3", 3)
+            sample_df = self._fetch_frame(f"SELECT * FROM {identifier(table_name)} LIMIT 3", 3)
             
-            lines = [f"CREATE TABLE {table_name} ("]
+            lines = [f"CREATE TABLE {identifier(table_name)} ("]
             col_defs = []
             for c in cols:
                 cname = c["column_name"]
@@ -545,7 +635,7 @@ class DatabaseEngine:
                 # Get sample values for this column
                 samples = sample_df[cname].dropna().unique().tolist()[:2]
                 sample_str = f" -- Samples: {samples}" if samples else ""
-                col_defs.append(f"    {cname} {ctype}{sample_str}")
+                col_defs.append(f"    {identifier(cname)} {ctype}{sample_str}")
             
             lines.append(",\n".join(col_defs))
             lines.append(");")
@@ -555,7 +645,9 @@ class DatabaseEngine:
         """Fetches first N sample rows from table."""
         with self._query_lock:
             try:
-                return self._fetch_frame(f"SELECT * FROM {table_name} LIMIT {limit}", limit)
+                if table_name not in self._approved_tables or type(limit) is not int or not 1 <= limit <= DEFAULT_ROW_LIMIT:
+                    return pd.DataFrame()
+                return self._fetch_frame(f"SELECT * FROM {identifier(table_name)} LIMIT {limit}", limit)
             except Exception as e:
                 logger.error(f"Failed to get sample rows for {table_name}: {e}")
                 return pd.DataFrame()
@@ -563,17 +655,9 @@ class DatabaseEngine:
     def get_all_tables(self) -> List[str]:
         """Returns list of registered table names in DuckDB."""
         with self._query_lock:
-            try:
-                df = self._conn.execute("SHOW TABLES").fetchdf()
-                if "name" in df.columns:
-                    return df["name"].tolist()
-                elif len(df.columns) > 0:
-                    return df[df.columns[0]].tolist()
-                return []
-            except Exception as e:
-                logger.error(f"Error fetching table list: {e}")
-                return []
+            return sorted(self._approved_tables)
 
     def get_table_metadata(self, table_name: str) -> Optional[Dict[str, Any]]:
         """Returns cached or refreshed metadata dictionary for a table."""
-        return self._table_metadata.get(table_name)
+        with self._query_lock:
+            return self._table_metadata.get(table_name) if table_name in self._approved_tables else None

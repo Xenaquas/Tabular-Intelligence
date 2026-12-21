@@ -7,11 +7,17 @@ if sys.stdout.encoding != 'utf-8':
 
 from config import OPENROUTER_API_KEY
 from core.db_engine import DatabaseEngine
+from core.session import AnalysisSession
 from core.semantic_index import SemanticValueIndex
 from core.agents.semantic_agent import set_semantic_index
 from core.agents.supervisor import OrchestratorSupervisor
 
 def run_live_demonstration():
+    with AnalysisSession():
+        _run_live_demonstration()
+
+
+def _run_live_demonstration():
     print("=" * 80)
     print("🚀 LIVE MULTI-AGENT TABULAR INTELLIGENCE DEMONSTRATION")
     print("=" * 80)

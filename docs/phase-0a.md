@@ -139,8 +139,8 @@ Stop after this PR for owner review; do not merge or start Phase 0B automaticall
 
 ## Follow-up: preserving known limitations
 
-`tests/offline/test_limitation_registry.py` records the four known limitation test
-names and their strict, exception-scoped xfail markers. Deleting or renaming a
+The TI-02A check originally tracked four known limitation test names and
+their strict, exception-scoped xfail markers. Deleting or renaming a
 registered test, removing its marker, or changing those marker arguments fails the
 registry check. For a reviewed fix, replace the xfail with a passing regression test
 and intentionally remove its registry entry in the same change. The registry is a
@@ -148,28 +148,19 @@ review aid, not proof that the tests cover every consequence of a defect.
 
 Import checks run each active module in a fresh subprocess with sockets disabled and
 client construction patched before import. A synthetic import-time client is a
-positive control. TI-03 SQL policy and TI-04 session isolation remain open.
+positive control.
 
-## TI-03 follow-up plan
+## TI-03 and TI-04 follow-up
 
-The current `DatabaseEngine.execute_sql` executes arbitrary SQL on a shared
-DuckDB connection. SQL and chart tools accept model-supplied SQL, while profiling
-and statistics also construct queries; engine schema/sample helpers execute
-queries directly. TI-03 is not implemented by the integrity follow-up.
+The Phase 0A evidence above records the original baseline. The current boundary
+and acceptance criteria are in [SQL and session ownership](ti-03-ti-04.md).
+The strict DDL and process-global session expected failures were replaced by
+passing regressions in `tests/offline/test_security_boundary.py`. The 5,001-row
+retrieval limitation remains registered.
 
-A separate change should inventory all active execution paths and distinguish
-trusted ingestion/metadata operations from untrusted analytical queries. Give each
-session an explicit registry of permitted relations and route every untrusted query
-through one fail-closed policy. Use a maintained DuckDB-compatible AST parser to
-accept one SELECT/CTE over registered relations and an explicit safe function set;
-reject unknown syntax and nodes, mutations, external readers, extensions, and
-multiple statements. Bind literal parameters where applicable and quote identifiers
-from the registry. Configure and verify DuckDB external access restrictions before
-untrusted input, and test actual behavior against the pinned DuckDB version.
-Negative tests must verify no file, network, database, or extension side effects;
-positive tests must cover SQL, chart, profiling and statistics routes. Establish
-resource limits and investigate parser/engine dialect differences and DuckDB
-configuration bypasses. Neither parsing nor engine configuration alone is a
-complete sandbox; process isolation and a security review are needed before
-exposure to untrusted users. Coordinate relation scoping with TI-04 session
-isolation, which remains open.
+CI runs `pytest -q --check-xfail-registry` against the full collection, including
+marks supplied by plugins before collection completes. An intentional new strict
+expected failure requires a reviewed node ID and exception type in
+`xfail_registry.py`. A reviewed fix should add passing coverage and remove the
+matching registry entry and mark in the same patch. Focused runs can omit the
+registry option because they do not collect the full suite.

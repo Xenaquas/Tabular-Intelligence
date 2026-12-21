@@ -129,8 +129,6 @@ class ArtifactStore:
     Tracks intermediate subagent thoughts, executed queries, result DataFrames,
     and Plotly charts to render seamlessly in Streamlit's Live Agent Canvas.
     """
-    _instance = None
-    _lock = threading.Lock()
 
     def __init__(self):
         self._data: Dict[str, Any] = {
@@ -149,10 +147,9 @@ class ArtifactStore:
 
     @classmethod
     def get_instance(cls) -> "ArtifactStore":
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+        from core.session import current_session
+
+        return current_session().artifacts
 
     def add_listener(self, listener: Callable[[Dict[str, Any]], None]):
         """Registers a real-time listener for streaming agent trace updates."""

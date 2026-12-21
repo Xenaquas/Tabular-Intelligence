@@ -21,8 +21,8 @@ class RecordingConnection:
         self._connection = connection
         self.reader_sizes = []
 
-    def execute(self, query):
-        return self._connection.execute(query)
+    def execute(self, query, *args):
+        return self._connection.execute(query, *args)
 
     def to_arrow_reader(self, size):
         self.reader_sizes.append(size)
