@@ -169,6 +169,14 @@ def init_session():
             st.session_state[k] = v
 
 
+def end_data_session():
+    st.session_state.analysis_session.close()
+    for key in ("analysis_session", "db_engine", "semantic_index", "active_table",
+                "active_dataset_name", "table_metadata", "chat_history", "dataset_fingerprint",
+                "dataset_source", "dataset_upload"):
+        st.session_state.pop(key, None)
+
+
 init_session()
 
 def load_dataset(df: pd.DataFrame, table_name: str, display_name: str,
@@ -223,7 +231,8 @@ with st.sidebar:
     dataset_option = st.radio(
         "Select Active Dataset",
         ["📦 Built-in Retail Benchmark", "📤 Upload Custom Data"],
-        label_visibility="collapsed"
+        label_visibility="collapsed",
+        key="dataset_source",
     )
     
     if dataset_option == "📦 Built-in Retail Benchmark":
@@ -245,7 +254,8 @@ with st.sidebar:
         uploaded_file = st.file_uploader(
             "Upload Excel or CSV file",
             type=["csv", "xlsx", "xls"],
-            help="Maximum file size: 15 MB"
+            help="Maximum file size: 15 MB",
+            key="dataset_upload",
         )
         if uploaded_file is not None:
             uploaded_bytes = uploaded_file.getvalue()
@@ -302,12 +312,7 @@ with st.sidebar:
         st.session_state.chat_history = []
         st.rerun()
 
-    if st.button("End data session", use_container_width=True):
-        st.session_state.analysis_session.close()
-        for key in ("analysis_session", "db_engine", "semantic_index", "active_table",
-                    "active_dataset_name", "table_metadata", "chat_history", "dataset_fingerprint"):
-            st.session_state.pop(key, None)
-        st.rerun()
+    st.button("End data session", use_container_width=True, on_click=end_data_session)
 
 # --- 5. Main Canvas Header
 st.markdown("""

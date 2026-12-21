@@ -423,3 +423,16 @@ def test_the_uploaded_value_is_exact_in_the_interface(app):
     premium = [column for column in metadata["schema"] if column["column_name"] == "premium"][0]
     assert premium["column_type"] == "BIGINT", premium
     assert metadata["row_count"] == 2
+
+def test_end_data_session_clears_upload_and_catalog(app):
+    upload(app, "policies.csv", VALID_CSV)
+    old = app.session_state["analysis_session"]
+    catalog = Path(old.catalog.db_path)
+    assert catalog.exists()
+    button = next(button for button in app.button if button.label == "End data session")
+    button.click().run()
+
+    assert not app.exception, app.exception
+    assert old.closed and not catalog.exists()
+    assert app.session_state["analysis_session"] is not old
+    assert "t_policies" not in app.session_state["db_engine"].get_all_tables()
