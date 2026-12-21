@@ -1,6 +1,7 @@
 from typing import Optional
 import pandas as pd
 from core.db_engine import DatabaseEngine
+from core.sql_policy import identifier
 from config import logger
 
 from core.tools.artifact_store import safe_df_to_markdown
@@ -69,8 +70,8 @@ def get_missing_values_report(table_name: str) -> str:
         columns = meta["columns"]
 
     # Construct aggregation SQL for nulls
-    null_exprs = [f"COUNT(*) - COUNT({col}) AS {col}_nulls" for col in columns]
-    query = f"SELECT COUNT(*) AS total_rows, {', '.join(null_exprs)} FROM {table_name}"
+    null_exprs = [f"COUNT(*) - COUNT({identifier(col)}) AS {identifier(col + '_nulls')}" for col in columns]
+    query = f"SELECT COUNT(*) AS total_rows, {', '.join(null_exprs)} FROM {identifier(table_name)}"
     
     res_df, err = engine.execute_sql(query)
     if err or res_df is None or res_df.empty:
@@ -112,10 +113,10 @@ def get_column_cardinality_and_stats(table_name: str, column_name: str) -> str:
     # Check distinct count and top values
     query_top = f"""
     SELECT 
-        COALESCE(CAST({column_name} AS VARCHAR), '[NULL]') AS value,
+        COALESCE(CAST({identifier(column_name)} AS VARCHAR), '[NULL]') AS value,
         COUNT(*) AS frequency,
-        ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM {table_name}), 2) AS percentage
-    FROM {table_name}
+        ROUND(COUNT(*) * 100.0 / (SELECT COUNT(*) FROM {identifier(table_name)}), 2) AS percentage
+    FROM {identifier(table_name)}
     GROUP BY 1
     ORDER BY frequency DESC
     LIMIT 10;
@@ -125,7 +126,7 @@ def get_column_cardinality_and_stats(table_name: str, column_name: str) -> str:
     if err or res_df is None:
         return f"Error profiling column '{column_name}': {err}"
         
-    count_query = f"SELECT COUNT(DISTINCT {column_name}) AS distinct_cnt, COUNT(*) AS total_cnt FROM {table_name}"
+    count_query = f"SELECT COUNT(DISTINCT {identifier(column_name)}) AS distinct_cnt, COUNT(*) AS total_cnt FROM {identifier(table_name)}"
     cnt_df, _ = engine.execute_sql(count_query)
     distinct_cnt = cnt_df["distinct_cnt"].iloc[0] if cnt_df is not None and not cnt_df.empty else "N/A"
     total_cnt = cnt_df["total_cnt"].iloc[0] if cnt_df is not None and not cnt_df.empty else "N/A"
@@ -155,7 +156,7 @@ def preview_dataset_sample(table_name: str, n_rows: int = 5) -> str:
     """
     engine = DatabaseEngine.get_instance()
     limit = min(max(1, n_rows), 20)
-    df, err = engine.execute_sql(f"SELECT * FROM {table_name} LIMIT {limit}")
+    df, err = engine.execute_sql(f"SELECT * FROM {identifier(table_name)} LIMIT {limit}")
     if err or df is None:
         return f"Error fetching sample: {err}"
     if df.empty:

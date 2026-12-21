@@ -3,6 +3,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from core.db_engine import DatabaseEngine
+from core.sql_policy import identifier
 from core.tools.artifact_store import ArtifactStore
 from config import logger
 
@@ -126,7 +127,7 @@ def generate_plotly_chart(
             )
 
         chart_result = engine.execute_sql_detailed(
-            f"SELECT * FROM {table_name} LIMIT {CHART_SAMPLE_LIMIT}")
+            f"SELECT * FROM {identifier(table_name)} LIMIT {CHART_SAMPLE_LIMIT}")
         df, err = chart_result.frame, chart_result.error
         result_meta = chart_result.as_metadata()
         if err is None and df is not None and not df.empty:
@@ -136,7 +137,7 @@ def generate_plotly_chart(
             # measurement fails the size stays unknown and the chart is
             # marked partial rather than complete.
             counted, count_error = engine.execute_aggregate(
-                f"SELECT COUNT(*) AS row_total FROM {table_name}")
+                f"SELECT COUNT(*) AS row_total FROM {identifier(table_name)}")
             if count_error or counted is None or counted.empty:
                 # The size could not be measured. The chart stays partial:
                 # a size that was never measured is never claimed.

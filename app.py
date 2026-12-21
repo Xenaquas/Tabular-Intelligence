@@ -20,11 +20,10 @@ from config import (
     logger
 )
 
-from core.db_engine import DatabaseEngine
 from core.semantic_index import SemanticValueIndex
-from core.agents.semantic_agent import set_semantic_index
+from core.session import AnalysisSession
 from core.agents.supervisor import OrchestratorSupervisor
-from core.tools.artifact_store import ArtifactStore, describe_result_completeness
+from core.tools.artifact_store import describe_result_completeness
 from core.upload_service import UploadRejected, decide_upload
 
 # --- 1. Streamlit Configuration
@@ -149,8 +148,10 @@ st.markdown("""
 
 # --- 3. Session State Initialization
 def init_session():
+    if "analysis_session" not in st.session_state:
+        st.session_state.analysis_session = AnalysisSession()
     defaults = {
-        "db_engine": DatabaseEngine.get_instance(),
+        "db_engine": st.session_state.analysis_session.engine,
         "semantic_index": None,
         "active_table": None,
         "active_dataset_name": None,
@@ -198,7 +199,7 @@ def load_dataset(df: pd.DataFrame, table_name: str, display_name: str,
     st.session_state.active_table = table_name
     st.session_state.active_dataset_name = display_name
     st.session_state.semantic_index = sem_index
-    set_semantic_index(sem_index)
+    st.session_state.analysis_session.semantic_index = sem_index
     if fingerprint is not None:
         st.session_state["dataset_fingerprint"] = fingerprint
     logger.info(f"Loaded dataset '{display_name}' as table '{table_name}'.")
@@ -301,6 +302,13 @@ with st.sidebar:
         st.session_state.chat_history = []
         st.rerun()
 
+    if st.button("End data session", use_container_width=True):
+        st.session_state.analysis_session.close()
+        for key in ("analysis_session", "db_engine", "semantic_index", "active_table",
+                    "active_dataset_name", "table_metadata", "chat_history", "dataset_fingerprint"):
+            st.session_state.pop(key, None)
+        st.rerun()
+
 # --- 5. Main Canvas Header
 st.markdown("""
 <div class="app-header">
@@ -387,7 +395,6 @@ def render_thinking_accordion(traces, sql, dataframe, is_initially_open=False):
                 for t in profiler_traces:
                     st.caption(t.get("details", ""))
 
-from core.metadata_store import SQLiteMetadataStore
 
 def clean_markdown_output(text: str) -> str:
     r"""
@@ -468,7 +475,7 @@ if query_to_run:
         with st.status("🧠 **Thinking and orchestrating multi-agent plan...**", expanded=True) as status_box:
             
             # Register dynamic listener to stream each step live into status_box
-            store = ArtifactStore.get_instance()
+            store = st.session_state.analysis_session.artifacts
             def live_trace_listener(step):
                 agent = step.get("agent", "Agent")
                 action = step.get("action", "Action")
@@ -487,14 +494,12 @@ if query_to_run:
                 "stats": st.session_state.subagent_model
             }
             
-            supervisor = OrchestratorSupervisor(
-                model_config=model_config
-            )
-            
             start_time = time.time()
 
             try:
-                result = supervisor.analyze(query_to_run, st.session_state.active_table)
+                with st.session_state.analysis_session.activate():
+                    supervisor = OrchestratorSupervisor(model_config=model_config)
+                    result = supervisor.analyze(query_to_run, st.session_state.active_table)
             finally:
                 store.remove_listener(live_trace_listener)
             duration_ms = round((time.time() - start_time) * 1000, 1)
@@ -534,14 +539,14 @@ if query_to_run:
         # Result completeness: never present a truncated row set as a complete answer.
         # The metadata of the displayed rows is used, not the metadata of the last
         # tool call, so a later statistics call cannot mask a truncated result.
-        result_meta = ArtifactStore.get_instance().displayed_result_meta() or {}
+        result_meta = st.session_state.analysis_session.artifacts.displayed_result_meta() or {}
         completeness_warning = describe_result_completeness(result_meta)
         if completeness_warning:
             st.warning(completeness_warning)
 
         # Persist query execution history to SQLite metadata store
         try:
-            SQLiteMetadataStore.get_instance().log_query_execution(
+            st.session_state.analysis_session.catalog.log_query_execution(
                 table_name=st.session_state.active_table or "unknown",
                 user_prompt=query_to_run,
                 executed_sql=result.get("sql"),

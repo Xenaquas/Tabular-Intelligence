@@ -10,6 +10,7 @@ os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 
 
 def pytest_addoption(parser):
+    parser.addoption("--check-xfail-registry", action="store_true", help="Check strict xfails across the full suite")
     parser.addoption("--run-bedrock", action="store_true", help="Allow paid Bedrock tests")
     parser.addoption("--run-nomic", action="store_true", help="Allow local Nomic tests")
 
@@ -40,3 +41,13 @@ def live_network(request):
         yield
     finally:
         pytest_socket.disable_socket()
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_finish(session):
+    if session.config.getoption("--check-xfail-registry"):
+        from xfail_registry import registry_errors
+
+        errors = registry_errors(session.items, session.config.getini("strict_xfail"))
+        if errors:
+            raise pytest.UsageError("\n".join(errors))

@@ -54,10 +54,12 @@ def peak_rss_mib():
 
 def build_table(engine, rows):
     """Builds the synthetic table inside DuckDB, without a pandas frame."""
-    engine.execute_sql_detailed(
+    # This fixed DDL seeds the local benchmark, outside the app tool routes.
+    engine._conn.execute(
         f"CREATE OR REPLACE TABLE synthetic_large AS "
         f"SELECT i AS x, i * 2 AS y FROM range(0, {rows}) t(i)"
     )
+    engine._approved_tables.add("synthetic_large")
 
 
 def main():
@@ -74,6 +76,8 @@ def main():
     if arguments.mode == "bounded":
         result = engine.execute_sql_detailed(
             "SELECT * FROM synthetic_large", max_rows=arguments.limit)
+        if result.error:
+            parser.exit(1, f"{result.error}\n")
         materialized = result.returned_rows
         total_known = result.total_rows
         truncated = result.truncated
@@ -99,6 +103,7 @@ def main():
         "peak_rss_mib": round(peak, 1),
         "peak_rss_growth_mib": round(peak - baseline, 1),
     }
+    engine.close()
     print(json.dumps(report))
     return 0
 

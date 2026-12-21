@@ -34,10 +34,11 @@ def peak_rss_mib():
 
 def build_large_table(engine, rows=TABLE_ROWS):
     """Builds a synthetic table inside the database, without a pandas frame."""
-    engine.execute_sql_detailed(
+    engine._conn.execute(
         f"CREATE OR REPLACE TABLE synthetic_large AS "
         f"SELECT i AS x, i * 2 AS y FROM range(0, {rows}) t(i)"
     )
+    engine._approved_tables.add("synthetic_large")
     return engine.execute_sql_detailed("SELECT COUNT(*) AS row_total FROM synthetic_large").frame
 
 

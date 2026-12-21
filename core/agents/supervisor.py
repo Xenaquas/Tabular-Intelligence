@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 from typing import Optional, Dict, Any
 from config import SUPERVISOR_MODEL, SUBAGENT_MODEL, FALLBACK_MODEL, OPENROUTER_API_KEY, logger
 from core.agents.llm_factory import get_openrouter_model
@@ -6,6 +7,7 @@ from core.agents.semantic_agent import run_semantic_resolver
 from core.agents.sql_agent import run_sql_analyst
 from core.agents.stats_agent import run_stats_visualizer
 from core.tools.artifact_store import ArtifactStore
+from core.session import current_session
 
 try:
     from strands import Agent, tool
@@ -20,14 +22,15 @@ except ImportError:
     def tool(func):
         return func
 
-_CURRENT_API_KEY: Optional[str] = None
-_CURRENT_MODEL_CONFIG: Dict[str, str] = {}
+_model_context = ContextVar("model_context", default=None)
 
-def set_agent_context(api_key: Optional[str] = None, model_config: Optional[Dict[str, str]] = None):
-    global _CURRENT_API_KEY, _CURRENT_MODEL_CONFIG
-    _CURRENT_API_KEY = api_key
-    if model_config:
-        _CURRENT_MODEL_CONFIG = model_config
+
+def model_context():
+    session = current_session()
+    context = _model_context.get()
+    if context is None or context[0] is not session:
+        raise RuntimeError("An active model context is required.")
+    return context[1:]
 
 @tool
 def delegate_to_data_profiler(task_description: str) -> str:
@@ -41,8 +44,8 @@ def delegate_to_data_profiler(task_description: str) -> str:
     Returns:
         str: Schema summary, missing value report, or column profiles.
     """
-    model_id = _CURRENT_MODEL_CONFIG.get("profiler", SUBAGENT_MODEL)
-    return run_profiler(task_description, api_key=_CURRENT_API_KEY, model_id=model_id)
+    api_key, config = model_context()
+    return run_profiler(task_description, api_key=api_key, model_id=config.get("profiler", SUBAGENT_MODEL))
 
 @tool
 def delegate_to_semantic_resolver(task_description: str) -> str:
@@ -57,8 +60,8 @@ def delegate_to_semantic_resolver(task_description: str) -> str:
     Returns:
         str: Exact column and value matches or deterministic fallback notification.
     """
-    model_id = _CURRENT_MODEL_CONFIG.get("semantic", SUBAGENT_MODEL)
-    return run_semantic_resolver(task_description, api_key=_CURRENT_API_KEY, model_id=model_id)
+    api_key, config = model_context()
+    return run_semantic_resolver(task_description, api_key=api_key, model_id=config.get("semantic", SUBAGENT_MODEL))
 
 @tool
 def delegate_to_sql_analyst(task_description: str) -> str:
@@ -72,8 +75,8 @@ def delegate_to_sql_analyst(task_description: str) -> str:
     Returns:
         str: Formatted execution results, markdown table, or self-healed SQL query summary.
     """
-    model_id = _CURRENT_MODEL_CONFIG.get("sql", SUPERVISOR_MODEL)
-    return run_sql_analyst(task_description, api_key=_CURRENT_API_KEY, model_id=model_id)
+    api_key, config = model_context()
+    return run_sql_analyst(task_description, api_key=api_key, model_id=config.get("sql", SUPERVISOR_MODEL))
 
 @tool
 def delegate_to_stats_visualizer(task_description: str) -> str:
@@ -87,8 +90,8 @@ def delegate_to_stats_visualizer(task_description: str) -> str:
     Returns:
         str: Computed statistical metrics (Mean, Median, IQR, Min/Max) and confirmation of rendered Plotly chart.
     """
-    model_id = _CURRENT_MODEL_CONFIG.get("stats", SUBAGENT_MODEL)
-    return run_stats_visualizer(task_description, api_key=_CURRENT_API_KEY, model_id=model_id)
+    api_key, config = model_context()
+    return run_stats_visualizer(task_description, api_key=api_key, model_id=config.get("stats", SUBAGENT_MODEL))
 
 SUPERVISOR_SYSTEM_PROMPT = """You are the Lead Analytical Orchestrator in an autonomous multi-agent Tabular Intelligence Swarm.
 You receive natural-language analytical questions, derive execution plans, delegate tasks to specialized subagents via tool wrappers, and deliver comprehensive, fact-grounded, numerical answers.
@@ -117,9 +120,9 @@ class OrchestratorSupervisor:
     Master Coordinator Agent managing multi-agent swarm execution for tabular intelligence.
     """
     def __init__(self, api_key: Optional[str] = None, model_config: Optional[Dict[str, str]] = None):
+        current_session()
         self.api_key = (api_key or OPENROUTER_API_KEY or "").strip()
-        self.model_config = model_config or {}
-        set_agent_context(self.api_key, self.model_config)
+        self.model_config = dict(model_config or {})
         
         self.sup_model_id = self.model_config.get("supervisor", SUPERVISOR_MODEL)
         self.tools = [
@@ -145,6 +148,15 @@ class OrchestratorSupervisor:
         """
         Runs the full multi-agent swarm analysis for a user query with automatic fallback.
         """
+        session = current_session()
+        with session.request():
+            token = _model_context.set((session, self.api_key, self.model_config))
+            try:
+                return self._analyze(user_query, active_table)
+            finally:
+                _model_context.reset(token)
+
+    def _analyze(self, user_query: str, active_table: str) -> Dict[str, Any]:
         store = ArtifactStore.get_instance()
         store.reset()
         store.add_trace("Orchestrator Supervisor", "Planning", f"Query: '{user_query}' on table '{active_table}'")

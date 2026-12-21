@@ -44,8 +44,6 @@ def app(monkeypatch, tmp_path):
     monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
     monkeypatch.setattr(boto3, "client", forbidden)
     monkeypatch.setattr(boto3.Session, "client", forbidden)
-    monkeypatch.setattr(DatabaseEngine, "_instance", None)
-    monkeypatch.setattr(ArtifactStore, "_instance", None)
 
     pytest_socket.enable_socket()
     try:
@@ -54,7 +52,10 @@ def app(monkeypatch, tmp_path):
         assert not instance.exception, instance.exception
         select_upload_option(instance)
         assert not instance.exception, instance.exception
-        yield instance
+        try:
+            yield instance
+        finally:
+            instance.session_state["analysis_session"].close()
     finally:
         pytest_socket.disable_socket()
 
@@ -399,7 +400,7 @@ def test_the_catalog_entry_follows_the_published_dataset(app):
     from core.metadata_store import SQLiteMetadataStore
     upload(app, "policies.csv", VALID_CSV)
     assert not app.exception, app.exception
-    catalog = SQLiteMetadataStore.get_instance().list_datasets()
+    catalog = app.session_state["analysis_session"].catalog.list_datasets()
     published = [entry for entry in catalog if entry["table_name"] == "t_policies"]
     assert published, "the published dataset is not in the catalog"
     assert published[0]["row_count"] == 2

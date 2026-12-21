@@ -1,4 +1,3 @@
-import traceback
 from typing import Optional
 import pandas as pd
 from core.db_engine import DatabaseEngine
@@ -16,15 +15,14 @@ except ImportError:
 def execute_duckdb_sql(query: str) -> str:
     """
     Executes a strict DuckDB SQL query against the active dataset session.
-    If the query fails, catches the DuckDB error and returns the exact error traceback
-    so you can inspect the failure and autonomously fix/self-heal the SQL query.
+    Returns a sanitized query failure when the analytical read does not succeed.
     
     Args:
         query (str): The DuckDB SQL query to execute.
         
     Returns:
         str: On success, returns formatted markdown table and record count.
-             On failure, returns detailed DuckDB error message and traceback for query repair.
+             On failure, returns the policy or execution error.
     """
     engine = DatabaseEngine.get_instance()
     store = ArtifactStore.get_instance()
@@ -83,10 +81,10 @@ def execute_duckdb_sql(query: str) -> str:
         return summary_msg
 
     except Exception as e:
-        tb = traceback.format_exc()
-        err_msg = f"❌ Unhandled Exception during SQL execution:\n{str(e)}\n\nTraceback:\n{tb}"
+        logger.warning("SQL tool failed (%s)", type(e).__name__)
+        err_msg = "SQL results could not be prepared."
         store.set_error(err_msg)
-        store.add_trace("SQL Engine", "Execution Exception", str(e), status="error")
+        store.add_trace("SQL Engine", "Execution Exception", err_msg, status="error")
         return f"{err_msg}\nPlease analyze the error and formulate an alternate valid SQL query."
 
 @tool

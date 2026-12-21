@@ -20,7 +20,9 @@ BIG_UNSIGNED = 18446744073709551615
 
 def make_table(engine, statement):
     """Creates a table whose column types are set by DuckDB itself."""
-    engine.execute_sql_detailed(statement)
+    # Fixed test fixtures need native DuckDB types that Pandas cannot create.
+    engine._conn.execute(statement)
+    engine._approved_tables.add("types_fixture")
 
 
 def test_a_nullable_bigint_keeps_the_exact_value(engine):

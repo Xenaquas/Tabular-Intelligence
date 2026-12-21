@@ -1,6 +1,6 @@
 import sqlite3
 import json
-import threading
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, Any, List, Optional
 from config import DATA_DIR, logger
@@ -10,8 +10,6 @@ class SQLiteMetadataStore:
     Dedicated SQLite storage engine for persisting table metadata, dataset catalogs,
     and query execution history. DuckDB remains the primary in-memory analytical engine.
     """
-    _instance = None
-    _lock = threading.Lock()
 
     def __init__(self, db_path: Optional[str] = None):
         if db_path is None:
@@ -25,10 +23,9 @@ class SQLiteMetadataStore:
 
     @classmethod
     def get_instance(cls) -> "SQLiteMetadataStore":
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+        from core.session import current_session
+
+        return current_session().catalog
 
     def _get_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.db_path, timeout=10)
@@ -37,7 +34,7 @@ class SQLiteMetadataStore:
 
     def _init_db(self):
         """Creates the metadata catalog tables if they do not exist."""
-        with self._get_connection() as conn:
+        with closing(self._get_connection()) as conn, conn:
             cursor = conn.cursor()
             cursor.execute("""
                 CREATE TABLE IF NOT EXISTS dataset_catalog (
@@ -91,7 +88,7 @@ class SQLiteMetadataStore:
         must not be reported as a success.
         """
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT OR REPLACE INTO dataset_catalog 
@@ -115,7 +112,7 @@ class SQLiteMetadataStore:
     def delete_dataset_metadata(self, table_name: str):
         """Removes the catalog entry of a table that is not published."""
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("DELETE FROM dataset_catalog WHERE table_name = ?", (table_name,))
                 conn.commit()
@@ -129,7 +126,7 @@ class SQLiteMetadataStore:
         can put the previous entry back exactly as it was.
         """
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM dataset_catalog WHERE table_name = ?", (table_name,))
                 row = cursor.fetchone()
@@ -147,7 +144,7 @@ class SQLiteMetadataStore:
         before the failed publish.
         """
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 if row is None:
                     cursor.execute(
@@ -191,7 +188,7 @@ class SQLiteMetadataStore:
         and ``truncated`` marks a partially returned result set.
         """
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("""
                     INSERT INTO query_history (table_name, user_prompt, executed_sql, execution_status, row_count, duration_ms, returned_rows, total_rows, result_truncated)
@@ -214,7 +211,7 @@ class SQLiteMetadataStore:
     def get_dataset_metadata(self, table_name: str) -> Optional[Dict[str, Any]]:
         """Retrieves stored dataset metadata from SQLite."""
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM dataset_catalog WHERE table_name = ?", (table_name,))
                 row = cursor.fetchone()
@@ -236,7 +233,7 @@ class SQLiteMetadataStore:
     def list_datasets(self) -> List[Dict[str, Any]]:
         """Returns all registered datasets in SQLite catalog."""
         try:
-            with self._get_connection() as conn:
+            with closing(self._get_connection()) as conn, conn:
                 cursor = conn.cursor()
                 cursor.execute("SELECT * FROM dataset_catalog ORDER BY created_at DESC")
                 return [dict(row) for row in cursor.fetchall()]

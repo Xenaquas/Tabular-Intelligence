@@ -39,4 +39,4 @@ jobs:
       - name: Compile and import active modules without network
         run: uv run --locked python scripts/check_baseline.py
       - name: Run offline tests and verify live-test skips
-        run: uv run --locked pytest -q
+        run: uv run --locked pytest -q --check-xfail-registry
