@@ -36,18 +36,19 @@ def execute_duckdb_sql(query: str) -> str:
     store.add_trace("SQL Engine", "Executing Query", clean_query)
     
     try:
-        df, error = engine.execute_sql(clean_query)
+        result = engine.execute_sql_detailed(clean_query)
+        df, error = result.frame, result.error
         if error:
             store.add_trace("SQL Engine", "Execution Error", error, status="error")
             return f"❌ DuckDB SQL Execution Failed:\n```\n{error}\n```\nPlease inspect the table schema and column names to self-heal and correct the SQL query."
 
         if df is None or df.empty:
-            store.set_sql(clean_query, pd.DataFrame())
+            store.set_sql(clean_query, pd.DataFrame(), result_meta=result.as_metadata())
             store.add_trace("SQL Engine", "Completed", "Query returned 0 rows", status="complete")
             return f"Query executed successfully, but returned 0 rows.\nExecuted SQL:\n```sql\n{clean_query}\n```"
 
-        store.set_sql(clean_query, df)
-        row_count = len(df)
+        store.set_sql(clean_query, df, result_meta=result.as_metadata())
+        row_count = result.returned_rows
         col_count = len(df.columns)
         store.add_trace("SQL Engine", "Completed", f"Returned {row_count} rows x {col_count} cols", status="complete")
 
@@ -56,9 +57,21 @@ def execute_duckdb_sql(query: str) -> str:
         preview_df = df.head(preview_limit)
         preview_md = safe_df_to_markdown(preview_df, index=False)
         
-        summary_msg = f"✅ Query Executed Successfully ({row_count:,} total rows, showing top {preview_limit}):\n\n{preview_md}"
-        if row_count > preview_limit:
-            summary_msg += f"\n\n*(Note: Displaying first {preview_limit} of {row_count:,} total rows. Full dataset stored in session context.)*"
+        if result.truncated:
+            withheld = (result.total_rows or result.returned_rows) - result.returned_rows
+            summary_msg = (
+                f"✅ Query Executed Successfully ({result.returned_rows:,} of {result.total_rows:,} rows returned"
+                f" — retrieval limit {result.row_limit:,}; the returned row set is INCOMPLETE."
+                f" Aggregate values are computed over the complete table.)\n\n{preview_md}"
+            )
+            summary_msg += (
+                f"\n\n*(Showing the first {preview_limit} of {result.returned_rows:,} returned rows."
+                f" {withheld:,} row(s) were withheld by the retrieval limit.)*"
+            )
+        else:
+            summary_msg = f"✅ Query Executed Successfully ({row_count:,} rows returned — complete result set):\n\n{preview_md}"
+            if row_count > preview_limit:
+                summary_msg += f"\n\n*(Note: Displaying first {preview_limit} of {row_count:,} total rows. Full dataset stored in session context.)*"
             
         return summary_msg
 

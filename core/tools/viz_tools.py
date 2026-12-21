@@ -65,8 +65,11 @@ def generate_plotly_chart(
     
     # 1. Fetch data
     df = None
+    result_meta = None
     if sql_query:
-        df, err = engine.execute_sql(sql_query)
+        chart_result = engine.execute_sql_detailed(sql_query)
+        df, err = chart_result.frame, chart_result.error
+        result_meta = chart_result.as_metadata()
         if err or df is None or df.empty:
             return f"Error executing chart SQL query: {err}"
     else:
@@ -78,7 +81,9 @@ def generate_plotly_chart(
                 df = last_df.copy()
         
         if df is None:
-            df, err = engine.execute_sql(f"SELECT * FROM {table_name} LIMIT 2000")
+            chart_result = engine.execute_sql_detailed(f"SELECT * FROM {table_name} LIMIT 2000")
+            df, err = chart_result.frame, chart_result.error
+            result_meta = chart_result.as_metadata()
             if err or df is None or df.empty:
                 last_df = store.get_all().get("last_dataframe")
                 if last_df is not None and not last_df.empty:
@@ -223,8 +228,17 @@ def generate_plotly_chart(
         # Register chart with session store
         store.set_chart(fig, c_type, title)
         store.add_trace("Visualization Agent", "Chart Created", f"Successfully rendered {c_type} chart: '{title}'", status="complete")
+        if result_meta is not None:
+            store.set_result_meta(result_meta)
         
-        return f"✅ Generated high-contrast Plotly `{c_type}` visualization: **{title}** (X: `{x_col}`, Y: `{y_col}`). The chart is rendered in the live canvas."
+        message = f"✅ Generated high-contrast Plotly `{c_type}` visualization: **{title}** (X: `{x_col}`, Y: `{y_col}`). The chart is rendered in the live canvas."
+        if result_meta and result_meta.get("truncated"):
+            message += (
+                f" ⚠️ INCOMPLETE: the chart was built from {result_meta.get('returned_rows', 0):,} of"
+                f" {result_meta.get('total_rows', 0):,} rows (retrieval limit {result_meta.get('row_limit', 0):,})."
+            )
+        
+        return message
 
     except Exception as e:
         err_msg = f"Failed to generate Plotly chart: {str(e)}"

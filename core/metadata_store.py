@@ -64,7 +64,23 @@ class SQLiteMetadataStore:
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             """)
+            self._ensure_query_history_columns(cursor)
             conn.commit()
+
+    def _ensure_query_history_columns(self, cursor) -> None:
+        """Adds the result-completeness columns to an existing query history table.
+
+        The migration is additive only: existing databases keep their rows and
+        their original columns.
+        """
+        existing = {row[1] for row in cursor.execute("PRAGMA table_info(query_history)").fetchall()}
+        for column, definition in (
+            ("returned_rows", "returned_rows INTEGER"),
+            ("total_rows", "total_rows INTEGER"),
+            ("result_truncated", "result_truncated INTEGER"),
+        ):
+            if column not in existing:
+                cursor.execute(f"ALTER TABLE query_history ADD COLUMN {definition}")
 
     def save_dataset_metadata(self, table_name: str, display_name: str, meta: Dict[str, Any]):
         """Persists or updates dataset metadata in SQLite."""
@@ -95,16 +111,34 @@ class SQLiteMetadataStore:
         executed_sql: Optional[str] = None,
         status: str = "success",
         row_count: int = 0,
-        duration_ms: float = 0.0
+        duration_ms: float = 0.0,
+        returned_rows: Optional[int] = None,
+        total_rows: Optional[int] = None,
+        truncated: bool = False
     ):
-        """Logs a query execution record into SQLite query history."""
+        """Logs a query execution record into SQLite query history.
+
+        ``returned_rows`` is the number of rows the caller actually received,
+        ``total_rows`` the exact number the query produced when that is known,
+        and ``truncated`` marks a partially returned result set.
+        """
         try:
             with self._get_connection() as conn:
                 cursor = conn.cursor()
                 cursor.execute("""
-                    INSERT INTO query_history (table_name, user_prompt, executed_sql, execution_status, row_count, duration_ms)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                """, (table_name, user_prompt, executed_sql, status, row_count, duration_ms))
+                    INSERT INTO query_history (table_name, user_prompt, executed_sql, execution_status, row_count, duration_ms, returned_rows, total_rows, result_truncated)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    table_name,
+                    user_prompt,
+                    executed_sql,
+                    status,
+                    row_count,
+                    duration_ms,
+                    returned_rows if returned_rows is not None else row_count,
+                    total_rows,
+                    1 if truncated else 0,
+                ))
                 conn.commit()
         except Exception as e:
             logger.error(f"Failed to log query history in SQLite: {e}")

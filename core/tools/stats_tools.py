@@ -17,6 +17,23 @@ except ImportError:
         """Fallback decorator if strands is not imported."""
         return func
 
+def _fetch_complete(engine: DatabaseEngine, query: str):
+    """Fetches the complete rows a statistic needs.
+
+    The retrieval limit is a preview limit for row-level evidence. Statistical
+    answers are never computed from a truncated column, otherwise a correlation
+    or a distribution would silently describe only the first rows.
+    """
+    result = engine.execute_sql_detailed(query, max_rows=None)
+    ArtifactStore.get_instance().set_result_meta(result.as_metadata())
+    return result.frame, result.error
+
+
+def _completeness_note(row_count: int) -> str:
+    """States that the statistic was computed over the complete column."""
+    return f"\n\n*Computed over {row_count:,} rows (complete column; the row preview limit does not apply to statistics).*"
+
+
 @tool
 def calculate_correlation_matrix(table_name: str, method: str = "pearson") -> str:
     """
@@ -33,7 +50,7 @@ def calculate_correlation_matrix(table_name: str, method: str = "pearson") -> st
     store = ArtifactStore.get_instance()
     store.add_trace("Stats Agent", "Correlation Analysis", f"Calculating {method} correlation on {table_name}")
     
-    df, err = engine.execute_sql(f"SELECT * FROM {table_name}")
+    df, err = _fetch_complete(engine, f"SELECT * FROM {table_name}")
     if err or df is None or df.empty:
         return f"Error retrieving data for correlation: {err}"
         
@@ -75,6 +92,7 @@ def calculate_correlation_matrix(table_name: str, method: str = "pearson") -> st
         
     lines.append("\n**Full Correlation Matrix:**")
     lines.append(safe_df_to_markdown(corr_matrix.round(3), index=True))
+    lines.append(_completeness_note(len(numeric_df)))
     return "\n".join(lines)
 
 @tool
@@ -95,7 +113,7 @@ def detect_outliers_iqr_zscore(table_name: str, column_name: str, method: str = 
     store = ArtifactStore.get_instance()
     store.add_trace("Stats Agent", "Outlier Detection", f"Testing column {column_name} using {method}")
     
-    df, err = engine.execute_sql(f"SELECT {column_name} FROM {table_name} WHERE {column_name} IS NOT NULL")
+    df, err = _fetch_complete(engine, f"SELECT {column_name} FROM {table_name} WHERE {column_name} IS NOT NULL")
     if err or df is None or df.empty:
         return f"Error retrieving column data: {err}"
         
@@ -159,7 +177,7 @@ def calculate_distribution_stats(table_name: str, column_name: str) -> str:
         str: Formatted statistical distribution profile with skewness interpretation.
     """
     engine = DatabaseEngine.get_instance()
-    df, err = engine.execute_sql(f"SELECT {column_name} FROM {table_name} WHERE {column_name} IS NOT NULL")
+    df, err = _fetch_complete(engine, f"SELECT {column_name} FROM {table_name} WHERE {column_name} IS NOT NULL")
     if err or df is None or df.empty:
         return f"Error retrieving data: {err}"
         
@@ -189,6 +207,7 @@ def calculate_distribution_stats(table_name: str, column_name: str) -> str:
     lines.append(f"| **Range (Min-Max)**| [{min_val:.2f}, {max_val:.2f}] | Overall domain span |")
     lines.append(f"| **Skewness** | {skew_val:+.3f} | {skew_desc} |")
     lines.append(f"| **Kurtosis** | {kurt_val:+.3f} | {kurt_desc} |")
+    lines.append(_completeness_note(len(series)))
     
     return "\n".join(lines)
 
@@ -255,7 +274,7 @@ def calculate_growth_metrics(table_name: str, time_column: str, metric_column: s
         ORDER BY {time_column};
         """
         
-    df, err = engine.execute_sql(query)
+    df, err = _fetch_complete(engine, query)
     if err or df is None:
         return f"Error computing growth metrics: {err}"
         

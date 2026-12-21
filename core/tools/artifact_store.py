@@ -46,6 +46,7 @@ class ArtifactStore:
             "last_chart_spec": None,
             "last_chart_type": None,
             "last_chart_title": None,
+            "last_result_meta": None,
             "agent_trace": [],
             "error": None
         }
@@ -85,6 +86,7 @@ class ArtifactStore:
                 "last_chart_spec": None,
                 "last_chart_type": None,
                 "last_chart_title": None,
+                "last_result_meta": None,
                 "agent_trace": [],
                 "error": None
             }
@@ -111,12 +113,23 @@ class ArtifactStore:
             except Exception as e:
                 logger.debug(f"Error in trace listener: {e}")
 
-    def set_sql(self, sql_query: str, result_df: Optional[pd.DataFrame] = None):
+    def set_sql(self, sql_query: str, result_df: Optional[pd.DataFrame] = None, result_meta: Optional[Dict[str, Any]] = None):
         """Sets the last generated SQL and associated result dataframe."""
         with self._store_lock:
             self._data["last_sql"] = sql_query
             if result_df is not None:
                 self._data["last_dataframe"] = result_df
+            if result_meta is not None:
+                self._data["last_result_meta"] = dict(result_meta)
+
+    def set_result_meta(self, result_meta: Optional[Dict[str, Any]] = None):
+        """Records how complete the most recent result set was.
+
+        Kept separate from the dataframe so that statistics and chart tools can
+        publish completeness without replacing the SQL agent's evidence rows.
+        """
+        with self._store_lock:
+            self._data["last_result_meta"] = dict(result_meta) if result_meta is not None else None
 
     def set_chart(self, chart_spec: Any, chart_type: str, title: str):
         """Stores the last generated Plotly chart figure or JSON spec."""

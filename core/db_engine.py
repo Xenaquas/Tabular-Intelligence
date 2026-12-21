@@ -1,8 +1,40 @@
 import duckdb
 import threading
 import pandas as pd
+from dataclasses import dataclass
 from typing import Dict, Any, List, Optional, Tuple
 from config import logger
+
+
+@dataclass(frozen=True)
+class QueryResult:
+    """A query outcome that states what was returned and what was withheld.
+
+    ``total_rows`` is the exact number of rows the query produced and is only
+    known when the fetch succeeded. ``truncated`` marks a row set that was cut
+    down by the retrieval limit, so callers never present partial rows as a
+    complete answer.
+    """
+
+    frame: Optional[pd.DataFrame]
+    error: Optional[str]
+    returned_rows: int = 0
+    total_rows: Optional[int] = None
+    truncated: bool = False
+    row_limit: Optional[int] = None
+
+    @property
+    def is_complete(self) -> bool:
+        return self.error is None and not self.truncated
+
+    def as_metadata(self) -> Dict[str, Any]:
+        return {
+            "returned_rows": self.returned_rows,
+            "total_rows": self.total_rows,
+            "truncated": self.truncated,
+            "row_limit": self.row_limit,
+            "is_complete": self.is_complete,
+        }
 
 class DatabaseEngine:
     """
@@ -42,8 +74,13 @@ class DatabaseEngine:
             # Derive revenue column if quantity & unit_price exist and revenue is not yet present
             if "quantity" in clean_df.columns and "unit_price" in clean_df.columns:
                 if "revenue" not in clean_df.columns:
-                    disc = clean_df["discount_pct"] if "discount_pct" in clean_df.columns else 0.0
-                    clean_df["revenue"] = (clean_df["quantity"].astype(float) * clean_df["unit_price"].astype(float) * (1.0 - disc.astype(float))).round(2)
+                    quantity = clean_df["quantity"].astype(float)
+                    unit_price = clean_df["unit_price"].astype(float)
+                    if "discount_pct" in clean_df.columns:
+                        discount = clean_df["discount_pct"].astype(float)
+                    else:
+                        discount = 0.0
+                    clean_df["revenue"] = (quantity * unit_price * (1.0 - discount)).round(2)
 
             
             # Register in DuckDB
@@ -82,32 +119,54 @@ class DatabaseEngine:
             return metadata
 
 
-    def execute_sql(self, query: str, max_rows: Optional[int] = 5000) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+    def execute_sql_detailed(self, query: str, max_rows: Optional[int] = 5000) -> QueryResult:
         """
-        Executes a SQL query against the in-memory DuckDB instance.
-        Returns a tuple of (result_dataframe, error_message).
-        On error, returns None and the detailed traceback string for agent self-healing.
+        Executes a SQL query and reports whether the returned row set is complete.
+
+        The row limit is a retrieval limit, not a correctness limit: aggregates
+        are computed by DuckDB over the complete table while the returned rows
+        may be cut down. Callers use the metadata to keep partial rows from
+        being presented as a complete answer.
         """
         with self._query_lock:
             try:
                 # Whitespace trimming only; this is not SQL validation.
                 clean_query = query.strip().rstrip(";")
                 logger.info(f"Executing DuckDB SQL: {clean_query}")
-                
+
                 result_df = self._conn.execute(clean_query).fetchdf()
-                if max_rows and len(result_df) > max_rows:
-                    logger.warning(f"Query returned {len(result_df)} rows; truncating to {max_rows} for performance.")
+                total_rows = len(result_df)
+                truncated = False
+                if max_rows and total_rows > max_rows:
+                    logger.warning(f"Query returned {total_rows} rows; truncating to {max_rows} for performance.")
                     result_df = result_df.head(max_rows)
-                    
-                return result_df, None
+                    truncated = True
+
+                return QueryResult(
+                    frame=result_df,
+                    error=None,
+                    returned_rows=len(result_df),
+                    total_rows=total_rows,
+                    truncated=truncated,
+                    row_limit=max_rows,
+                )
             except duckdb.Error as e:
                 err_msg = f"DuckDB Error: {type(e).__name__}: {str(e)}"
                 logger.error(f"SQL Execution Failed: {err_msg}\nQuery was:\n{query}")
-                return None, err_msg
+                return QueryResult(frame=None, error=err_msg, row_limit=max_rows)
             except Exception as e:
                 err_msg = f"Execution Error: {type(e).__name__}: {str(e)}"
                 logger.error(f"SQL Unexpected Error: {err_msg}\nQuery was:\n{query}")
-                return None, err_msg
+                return QueryResult(frame=None, error=err_msg, row_limit=max_rows)
+
+    def execute_sql(self, query: str, max_rows: Optional[int] = 5000) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+        """
+        Executes a SQL query against the in-memory DuckDB instance.
+        Returns a tuple of (result_dataframe, error_message).
+        On error, returns None and the detailed traceback string for agent self-healing.
+        """
+        result = self.execute_sql_detailed(query, max_rows=max_rows)
+        return result.frame, result.error
 
     def _get_table_schema_internal(self, table_name: str) -> List[Dict[str, str]]:
         """Internal helper to query table schema directly from DuckDB."""

@@ -24,6 +24,7 @@ from core.semantic_index import SemanticValueIndex
 from core.agents.semantic_agent import set_semantic_index
 from core.agents.supervisor import OrchestratorSupervisor
 from core.tools.artifact_store import ArtifactStore
+from core.upload_service import UploadRejected, decide_upload
 
 # --- 1. Streamlit Configuration
 st.set_page_config(
@@ -169,18 +170,37 @@ def init_session():
 init_session()
 
 def load_dataset(df: pd.DataFrame, table_name: str, display_name: str):
-    """Registers dataset in DuckDB and compiles local FAISS semantic index."""
+    """Registers dataset in DuckDB and compiles local FAISS semantic index.
+
+    The semantic index is built before any session state is written, so a
+    failure cannot leave a half-loaded dataset behind.
+    """
     meta = st.session_state.db_engine.register_dataframe(df, table_name)
-    st.session_state.table_metadata[table_name] = meta
-    st.session_state.active_table = table_name
-    st.session_state.active_dataset_name = display_name
-    
+
     # Build Semantic Index
     sem_index = SemanticValueIndex()
     sem_index.build_index_from_dataframe(df, table_name)
+
+    st.session_state.table_metadata[table_name] = meta
+    st.session_state.active_table = table_name
+    st.session_state.active_dataset_name = display_name
     st.session_state.semantic_index = sem_index
     set_semantic_index(sem_index)
     logger.info(f"Loaded dataset '{display_name}' as table '{table_name}'.")
+
+
+def discard_dataset(table_name: str):
+    """Removes a partially registered dataset and clears the session state."""
+    try:
+        st.session_state.db_engine.execute_sql(f'DROP TABLE IF EXISTS "{table_name}"')
+    except Exception as cleanup_error:
+        logger.warning(f"Cleanup of '{table_name}' failed: {cleanup_error}")
+    st.session_state.table_metadata.pop(table_name, None)
+    if st.session_state.active_table == table_name:
+        st.session_state.active_table = None
+        st.session_state.active_dataset_name = None
+        st.session_state.semantic_index = None
+        set_semantic_index(None)
 
 # Auto-load built-in benchmark dataset on startup
 if not st.session_state.active_table:
@@ -211,19 +231,28 @@ with st.sidebar:
             help="Maximum file size: 15 MB"
         )
         if uploaded_file is not None:
-            max_size_bytes = 15 * 1024 * 1024
-            if uploaded_file.size > max_size_bytes:
-                st.error(f"⚠️ File exceeds the 15 MB limit ({uploaded_file.size / (1024 * 1024):.1f} MB uploaded). Please upload a smaller file.")
+            uploaded_bytes = uploaded_file.getvalue()
+            try:
+                decision = decide_upload(
+                    uploaded_file.name,
+                    uploaded_bytes,
+                    st.session_state.get("dataset_fingerprint"),
+                )
+            except UploadRejected as rejection:
+                st.error(rejection.message)
             else:
-                clean_tbl = "t_" + re.sub(r"[^a-z0-9]", "_", uploaded_file.name.lower().split(".")[0])[:25]
-                if st.session_state.active_table != clean_tbl:
-                    with st.spinner(f"Ingesting `{uploaded_file.name}`..."):
-                        if uploaded_file.name.endswith(".csv"):
-                            df_custom = pd.read_csv(uploaded_file)
+                if decision.action == "skip_unchanged":
+                    st.info("This file is already loaded (identical content). Nothing was reprocessed.")
+                else:
+                    with st.spinner(f"Ingesting {decision.display_name}..."):
+                        try:
+                            load_dataset(decision.frame, decision.table_name, decision.display_name)
+                        except Exception:
+                            discard_dataset(decision.table_name)
+                            st.error("The file could not be registered as an analysis dataset. Check the file contents and upload it again.")
                         else:
-                            df_custom = pd.read_excel(uploaded_file)
-                        load_dataset(df_custom, clean_tbl, uploaded_file.name)
-                        st.rerun()
+                            st.session_state["dataset_fingerprint"] = decision.fingerprint
+                            st.rerun()
 
     # Active Dataset Overview Card
     if st.session_state.active_table:
@@ -481,6 +510,18 @@ if query_to_run:
                     use_container_width=True
                 )
                 
+        # Result completeness: never present a truncated row set as a complete answer
+        result_meta = ArtifactStore.get_instance().get_all().get("last_result_meta") or {}
+        if result_meta.get("truncated"):
+            returned_rows = result_meta.get("returned_rows", 0)
+            total_rows = result_meta.get("total_rows")
+            row_limit = result_meta.get("row_limit")
+            limit_note = f" (retrieval limit {row_limit:,})" if row_limit else ""
+            st.warning(
+                f"Partial result set: {returned_rows:,} of {total_rows:,} rows were returned{limit_note}."
+                " Aggregate values are computed over the complete table, but the rows shown here are incomplete."
+            )
+
         # Persist query execution history to SQLite metadata store
         try:
             SQLiteMetadataStore.get_instance().log_query_execution(
@@ -489,7 +530,10 @@ if query_to_run:
                 executed_sql=result.get("sql"),
                 status="success" if not result.get("error") else "error",
                 row_count=len(df_res) if df_res is not None else 0,
-                duration_ms=duration_ms
+                duration_ms=duration_ms,
+                returned_rows=result_meta.get("returned_rows"),
+                total_rows=result_meta.get("total_rows"),
+                truncated=bool(result_meta.get("truncated")),
             )
         except Exception as sqle:
             logger.debug(f"SQLite log notice: {sqle}")
