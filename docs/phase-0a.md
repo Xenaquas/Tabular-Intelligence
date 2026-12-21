@@ -173,3 +173,37 @@ configuration bypasses. Neither parsing nor engine configuration alone is a
 complete sandbox; process isolation and a security review are needed before
 exposure to untrusted users. Coordinate relation scoping with TI-04 session
 isolation, which remains open.
+
+## TI-03 / TI-04 design investigation at PR #4 head
+
+The registry check also flags new direct `@pytest.mark.xfail(strict=True, ...)`
+function decorators in `tests/test_*.py` and nested test directories. Removing a
+known item still requires a reviewed passing regression and an explicit registry
+update. This static scan does not detect aliases, dynamically applied markers,
+class-level marks, or parametrized marks; it is not a complete inventory of
+pytest's collected xfails. Reviewers must inspect changes to test configuration
+and marker application as well.
+
+The app currently keeps a process-wide DuckDB engine and artifact store and a
+module-global semantic index. SQL, chart, profiling and statistics tools call
+that engine, while schema/sample helpers and dataset registration use its raw
+connection. The upload rollback path currently issues `DROP TABLE` through the
+same public query interface. Fetching results materializes the full dataframe
+before applying the retrieval limit. A policy on the public query method alone
+would therefore neither preserve trusted cleanup nor establish scoped isolation.
+
+Proposed design: a session-owned context holds a connection, approved relation
+registry, semantic index, artifacts, and model/tool context; each tool receives
+that context explicitly, and cleanup closes resources on session end. Separate
+trusted dataset lifecycle operations from analytical execution. The analytical
+boundary must parse exactly one statement, validate the full AST against a
+fail-closed allowlist of relations, expressions and functions, use safely bound
+literals and quoted identifiers, and reject unknown constructs. Configure DuckDB
+external access, extension loading and related settings independently before
+accepting untrusted SQL. Use a restricted catalog/connection and enforce bounded
+results, time, memory and concurrency; verify limits against the pinned DuckDB
+version and document controls that require process isolation. Test every tool
+route, nested expressions, side effects and two concurrent synthetic sessions;
+run mutation controls for any xfail removed. Retain TI-03 and TI-04 as open until
+this complete boundary and lifecycle have been reviewed and tested. No claim of
+multiuser safety or SQL sandboxing is made by the registry change.
