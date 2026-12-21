@@ -23,7 +23,7 @@ from core.db_engine import DatabaseEngine
 from core.semantic_index import SemanticValueIndex
 from core.agents.semantic_agent import set_semantic_index
 from core.agents.supervisor import OrchestratorSupervisor
-from core.tools.artifact_store import ArtifactStore
+from core.tools.artifact_store import ArtifactStore, describe_result_completeness
 from core.upload_service import UploadRejected, decide_upload
 
 # --- 1. Streamlit Configuration
@@ -517,15 +517,9 @@ if query_to_run:
         # The metadata of the displayed rows is used, not the metadata of the last
         # tool call, so a later statistics call cannot mask a truncated result.
         result_meta = ArtifactStore.get_instance().displayed_result_meta() or {}
-        if result_meta.get("truncated"):
-            returned_rows = result_meta.get("returned_rows", 0)
-            total_rows = result_meta.get("total_rows")
-            row_limit = result_meta.get("row_limit")
-            limit_note = f" (retrieval limit {row_limit:,})" if row_limit else ""
-            st.warning(
-                f"Partial result set: {returned_rows:,} of {total_rows:,} rows were returned{limit_note}."
-                " The values produced by the query were not altered, but the rows shown here are incomplete."
-            )
+        completeness_warning = describe_result_completeness(result_meta)
+        if completeness_warning:
+            st.warning(completeness_warning)
 
         # Persist query execution history to SQLite metadata store
         try:

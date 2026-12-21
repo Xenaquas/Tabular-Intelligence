@@ -58,15 +58,22 @@ def execute_duckdb_sql(query: str) -> str:
         preview_md = safe_df_to_markdown(preview_df, index=False)
         
         if result.truncated:
-            withheld = (result.total_rows or result.returned_rows) - result.returned_rows
+            # A truncated result never carries an exact total: the count was not
+            # obtained, because obtaining it would mean reading every row.
+            scope = f'more than {result.returned_rows:,} rows returned'
+            withheld_note = (
+                ' The exact row count is unknown, because it was not obtained by'
+                ' reading the whole result.')
             summary_msg = (
-                f"✅ Query Executed Successfully ({result.returned_rows:,} of {result.total_rows:,} rows returned"
-                f" — retrieval limit {result.row_limit:,}; the returned row set is INCOMPLETE."
-                f" The values produced by the query itself were not altered by the retrieval limit.)\n\n{preview_md}"
+                f'✅ Query Executed Successfully ({scope} — retrieval limit'
+                f' {result.row_limit:,}; the returned row set is INCOMPLETE).'
+                f' The values produced by the query itself were not altered by the'
+                f' retrieval limit.'
+                f'\n\n{preview_md}'
             )
             summary_msg += (
-                f"\n\n*(Showing the first {preview_limit} of {result.returned_rows:,} returned rows."
-                f" {withheld:,} row(s) were withheld by the retrieval limit.)*"
+                f'\n\n*(Showing the first {preview_limit} of {result.returned_rows:,} returned rows.'
+                f'{withheld_note})*'
             )
         else:
             summary_msg = f"✅ Query Executed Successfully ({row_count:,} rows returned — complete result set):\n\n{preview_md}"

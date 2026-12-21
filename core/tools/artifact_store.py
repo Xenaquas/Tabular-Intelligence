@@ -30,6 +30,39 @@ def safe_df_to_markdown(df: pd.DataFrame, index: bool = False) -> str:
             rows.append("| " + " | ".join(vals) + " |")
         return "\n".join([header, separator] + rows)
 
+def describe_result_completeness(meta: Optional[Dict[str, Any]]) -> Optional[str]:
+    """Returns the warning text for an incomplete result set.
+
+    Returns ``None`` when the row set is complete, so the caller can use the
+    result directly as the condition for showing a warning. An unknown total
+    stays unknown: it is never rendered as a number, because the number was
+    never obtained.
+    """
+    if not meta or not meta.get("truncated"):
+        return None
+
+    returned_rows = meta.get("returned_rows") or 0
+    total_rows = meta.get("total_rows")
+    row_limit = meta.get("row_limit")
+    limit_note = f" (retrieval limit {row_limit:,})" if row_limit else ""
+
+    if total_rows is None:
+        scope = f"{returned_rows:,} rows were returned{limit_note}"
+        unknown_note = (
+            " The exact row count is unknown, because it was not obtained by"
+            " reading the whole result."
+        )
+    else:
+        scope = f"{returned_rows:,} of {total_rows:,} rows were returned{limit_note}"
+        unknown_note = ""
+
+    return (
+        f"Partial result set: {scope}.{unknown_note}"
+        " The values produced by the query were not altered, but the rows shown"
+        " here are incomplete."
+    )
+
+
 class ArtifactStore:
     """
     Thread-safe execution registry and artifact storage for multi-agent runs.

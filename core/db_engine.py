@@ -1,9 +1,32 @@
+import time
+
 import duckdb
 import threading
 import pandas as pd
 from dataclasses import dataclass
-from typing import Dict, Any, List, Optional, Tuple
+from typing import Dict, Any, Iterator, List, Optional, Tuple
 from config import logger
+
+# Resource budgets. The retrieval limit bounds the rows that are materialized in
+# the process; the complete-column budget bounds the reads that a statistic
+# needs in order to describe a whole column.
+DEFAULT_QUERY_TIMEOUT_S = 30.0
+DEFAULT_ROW_LIMIT = 5000
+COMPLETE_COLUMN_ROW_BUDGET = 250_000
+COMPLETE_COLUMN_CHUNK_ROWS = 50_000
+
+
+class ResourceBudgetExceeded(Exception):
+    '''Raised when a read would exceed its row or time budget.
+
+    The message is safe to show to a user: it states the limit that was hit and
+    never contains file content or a traceback.
+    '''
+
+    def __init__(self, message: str, limit: Optional[int] = None):
+        super().__init__(message)
+        self.message = message
+        self.limit = limit
 
 
 @dataclass(frozen=True)
@@ -26,6 +49,10 @@ class QueryResult:
     @property
     def is_complete(self) -> bool:
         return self.error is None and not self.truncated
+
+    @property
+    def total_known(self) -> bool:
+        return self.total_rows is not None
 
     def as_metadata(self) -> Dict[str, Any]:
         return {
@@ -119,47 +146,161 @@ class DatabaseEngine:
             return metadata
 
 
-    def execute_sql_detailed(self, query: str, max_rows: Optional[int] = 5000) -> QueryResult:
-        """
+    def execute_sql_detailed(self, query: str, max_rows: Optional[int] = DEFAULT_ROW_LIMIT,
+                             timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> QueryResult:
+        '''
         Executes a SQL query and reports whether the returned row set is complete.
 
-        The row limit is a retrieval limit, not a correctness limit: aggregates
-        are computed by DuckDB over the complete table while the returned rows
-        may be cut down. Callers use the metadata to keep partial rows from
-        being presented as a complete answer.
-        """
+        The row limit is applied while the result is read, so a query over a
+        large table never materializes more than the limit in the process. When
+        the limit hides rows the exact total is unknown and is reported as
+        unknown: the count is never obtained by fetching everything.
+        '''
         with self._query_lock:
+            started = time.monotonic()
+            # A limit of None means the default retrieval limit. There is no
+            # unbounded path: the whole result is never fetched, because an
+            # exact total must never be obtained by reading everything.
+            limit = DEFAULT_ROW_LIMIT if max_rows is None else max_rows
             try:
                 # Whitespace trimming only; this is not SQL validation.
-                clean_query = query.strip().rstrip(";")
-                logger.info(f"Executing DuckDB SQL: {clean_query}")
+                clean_query = query.strip().rstrip(';')
+                logger.info(f'Executing DuckDB SQL: {clean_query}')
 
-                result_df = self._conn.execute(clean_query).fetchdf()
-                total_rows = len(result_df)
-                truncated = False
-                if max_rows and total_rows > max_rows:
-                    logger.warning(f"Query returned {total_rows} rows; truncating to {max_rows} for performance.")
-                    result_df = result_df.head(max_rows)
-                    truncated = True
+                frame, overflowed = self._read_bounded(clean_query, limit)
+                elapsed = time.monotonic() - started
+                if timeout_s is not None and elapsed > timeout_s:
+                    err_msg = f'Query exceeded the {timeout_s:g}s time budget.'
+                    logger.warning(err_msg)
+                    return QueryResult(frame=None, error=err_msg, row_limit=limit)
+
+                if overflowed:
+                    logger.warning(
+                        f'Query returned more than {limit} rows; the result was cut at the retrieval limit.')
+                    return QueryResult(
+                        frame=frame,
+                        error=None,
+                        returned_rows=len(frame),
+                        total_rows=None,
+                        truncated=True,
+                        row_limit=limit,
+                    )
 
                 return QueryResult(
-                    frame=result_df,
+                    frame=frame,
                     error=None,
-                    returned_rows=len(result_df),
-                    total_rows=total_rows,
-                    truncated=truncated,
-                    row_limit=max_rows,
+                    returned_rows=len(frame),
+                    total_rows=len(frame),
+                    truncated=False,
+                    row_limit=limit,
                 )
             except duckdb.Error as e:
-                err_msg = f"DuckDB Error: {type(e).__name__}: {str(e)}"
-                logger.error(f"SQL Execution Failed: {err_msg}\nQuery was:\n{query}")
-                return QueryResult(frame=None, error=err_msg, row_limit=max_rows)
+                err_msg = f'DuckDB Error: {type(e).__name__}: {str(e)}'
+                logger.error(f'SQL Execution Failed: {err_msg}\nQuery was:\n{query}')
+                return QueryResult(frame=None, error=err_msg, row_limit=limit)
             except Exception as e:
-                err_msg = f"Execution Error: {type(e).__name__}: {str(e)}"
-                logger.error(f"SQL Unexpected Error: {err_msg}\nQuery was:\n{query}")
-                return QueryResult(frame=None, error=err_msg, row_limit=max_rows)
+                err_msg = f'Execution Error: {type(e).__name__}: {str(e)}'
+                logger.error(f'SQL Unexpected Error: {err_msg}\nQuery was:\n{query}')
+                return QueryResult(frame=None, error=err_msg, row_limit=limit)
 
-    def execute_sql(self, query: str, max_rows: Optional[int] = 5000) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+    def execute_aggregate(self, aggregate_sql: str,
+                           timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
+        '''Executes an aggregate query that has to collapse to a single row.
+
+        The aggregate is computed by DuckDB over the complete table, so the
+        value is exact while the result stays bounded to one row.
+        '''
+        result = self.execute_sql_detailed(aggregate_sql, max_rows=1, timeout_s=timeout_s)
+        if result.error:
+            return None, result.error
+        if result.frame is None:
+            return None, 'The aggregate query returned no result.'
+        if result.truncated:
+            # The query did not collapse to a single row. Its first rows are
+            # not an aggregate, so the result is refused instead of used.
+            return None, ('The aggregate query returned more than one row, so its result was not used.')
+        return result.frame, None
+
+    def stream_rows(self, query: str, max_total_rows: int = COMPLETE_COLUMN_ROW_BUDGET,
+                    timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S,
+                    chunk_size: int = COMPLETE_COLUMN_CHUNK_ROWS) -> Iterator[pd.DataFrame]:
+        '''Streams a result in bounded chunks.
+
+        Raises ResourceBudgetExceeded when the row budget or the time budget
+        would be exceeded, so a caller that needs a complete column fails safely
+        instead of growing without bound.
+        '''
+        with self._query_lock:
+            yield from self._read_stream(query, max_total_rows, timeout_s, chunk_size)
+
+    def read_complete_column(self, query: str,
+                             max_total_rows: int = COMPLETE_COLUMN_ROW_BUDGET,
+                             timeout_s: Optional[float] = DEFAULT_QUERY_TIMEOUT_S) -> pd.DataFrame:
+        '''Reads a complete result within the row and time budgets.
+
+        Raises ResourceBudgetExceeded when the budget is exceeded.
+        '''
+        with self._query_lock:
+            chunks = list(self._read_stream(query, max_total_rows, timeout_s, COMPLETE_COLUMN_CHUNK_ROWS))
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+
+    def _read_stream(self, query: str, max_total_rows: int, timeout_s: Optional[float],
+                    chunk_size: int) -> Iterator[pd.DataFrame]:
+        '''Reads the result cursor in bounded chunks.
+
+        The caller holds the query lock for the whole read, so a budgeted read
+        cannot run concurrently with another query on this engine.
+        '''
+        started = time.monotonic()
+        self._conn.execute(query)
+        columns = self._result_columns()
+        total = 0
+        while True:
+            if timeout_s is not None and (time.monotonic() - started) > timeout_s:
+                raise ResourceBudgetExceeded(
+                    f'The read exceeded the {timeout_s:g}s time budget after {total:,} rows.',
+                    limit=max_total_rows,
+                )
+            rows = self._conn.fetchmany(chunk_size)
+            if not rows:
+                break
+            total += len(rows)
+            if total > max_total_rows:
+                raise ResourceBudgetExceeded(
+                    f'This analysis needs more than {max_total_rows:,} rows, which is above the budget.',
+                    limit=max_total_rows,
+                )
+            yield self._frame_from_rows(rows, columns)
+
+    def _read_bounded(self, query: str, limit: int) -> Tuple[pd.DataFrame, bool]:
+        '''Reads at most limit rows and reports whether more existed.
+
+        The read asks for one row more than the limit, so an overflow is
+        detected without materializing the rest of the result.
+        '''
+        self._conn.execute(query)
+        columns = self._result_columns()
+        rows = self._conn.fetchmany(limit + 1)
+        overflowed = len(rows) > limit
+        if overflowed:
+            rows = rows[:limit]
+        return self._frame_from_rows(rows, columns), overflowed
+
+    def _result_columns(self) -> List[str]:
+        '''Returns the column names of the last executed statement.'''
+        description = self._conn.description or []
+        return [str(column[0]) for column in description]
+
+    @staticmethod
+    def _frame_from_rows(rows, columns) -> pd.DataFrame:
+        '''Builds a DataFrame from fetched rows without materializing more.'''
+        if not columns:
+            return pd.DataFrame(rows)
+        return pd.DataFrame(rows, columns=columns)
+
+    def execute_sql(self, query: str, max_rows: Optional[int] = DEFAULT_ROW_LIMIT) -> Tuple[Optional[pd.DataFrame], Optional[str]]:
         """
         Executes a SQL query against the in-memory DuckDB instance.
         Returns a tuple of (result_dataframe, error_message).

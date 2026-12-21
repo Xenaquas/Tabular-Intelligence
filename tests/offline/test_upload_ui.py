@@ -130,6 +130,97 @@ def test_empty_upload_is_reported_without_a_traceback(app):
     assert "empty" in errors[0].lower()
     assert "Traceback" not in errors[0]
 
+def test_a_failed_registration_is_rolled_back_completely(app, monkeypatch):
+    """A dataset that cannot be registered must leave nothing behind."""
+    from core.semantic_index import SemanticValueIndex
+
+    def explode(self, *args, **kwargs):
+        raise RuntimeError("synthetic registration failure")
+
+    monkeypatch.setattr(SemanticValueIndex, "build_index_from_dataframe", explode)
+    upload(app, "policies.csv", VALID_CSV)
+    assert not app.exception, app.exception
+
+    errors = [element.value for element in app.sidebar.error]
+    assert errors, "the failed registration was not reported to the user"
+    assert "could not be registered" in errors[0]
+    assert "Traceback" not in errors[0]
+    assert "synthetic registration failure" not in errors[0]
+
+    assert app.session_state["active_table"] == "retail_sales"
+    assert "t_policies" not in app.session_state["db_engine"].get_all_tables()
+    assert "t_policies" not in app.session_state["table_metadata"]
+
+
+def test_the_upload_error_is_a_fixed_message_that_does_not_depend_on_the_name(app):
+    """Whatever the file name is, the message is the same fixed message."""
+    upload(app, "policy[1].csv", MALFORMED_CSV)
+    assert not app.exception, app.exception
+    errors = [element.value for element in app.sidebar.error]
+    assert errors
+    assert errors[0] == (
+        "The uploaded CSV could not be parsed. "
+        "Check that it has a header row and a consistent delimiter."
+    )
+    assert "[" not in errors[0]
+    assert "Traceback" not in errors[0]
+
+
+def test_the_app_warns_that_the_displayed_rows_are_incomplete(app, monkeypatch):
+    """The interface states the incompleteness of the rows it shows."""
+    import pandas as pd
+    import streamlit as st
+
+    from core.agents.supervisor import OrchestratorSupervisor
+    from core.tools.artifact_store import ArtifactStore
+
+    def fake_init(self, *args, **kwargs):
+        return None
+
+    def fake_analyze(self, prompt, table_name=None):
+        store = ArtifactStore.get_instance()
+        store.set_sql(
+            "SELECT * FROM retail_sales",
+            pd.DataFrame({"x": [1, 2, 3]}),
+            result_meta={
+                "returned_rows": 3,
+                "total_rows": None,
+                "truncated": True,
+                "row_limit": 5000,
+                "is_complete": False,
+            },
+        )
+        return {
+            "summary": "Three rows were returned.",
+            "sql": "SELECT * FROM retail_sales",
+            "dataframe": pd.DataFrame({"x": [1, 2, 3]}),
+            "chart": None,
+            "trace": [],
+        }
+
+    monkeypatch.setattr(OrchestratorSupervisor, "__init__", fake_init)
+    monkeypatch.setattr(OrchestratorSupervisor, "analyze", fake_analyze)
+
+    recorded = []
+    original_warning = st.warning
+
+    def recording_warning(message, *args, **kwargs):
+        recorded.append(str(message))
+        return original_warning(message, *args, **kwargs)
+
+    monkeypatch.setattr(st, "warning", recording_warning)
+
+    app.chat_input[0].set_value("show me the rows").run()
+    assert not app.exception, app.exception
+
+    assert recorded, "the interface did not warn about the incomplete row set"
+    warning = recorded[0]
+    assert "Partial result set" in warning
+    assert "3 rows were returned" in warning
+    assert "exact row count is unknown" in warning
+    assert "None" not in warning
+
+
 def test_upload_after_switching_back_to_the_benchmark_is_loaded_again(app):
     """An unchanged file must still load when it is not the active dataset."""
     upload(app, "policies.csv", VALID_CSV)
