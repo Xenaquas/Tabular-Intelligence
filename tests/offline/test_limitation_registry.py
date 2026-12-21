@@ -8,7 +8,6 @@ KNOWN_LIMITATIONS = {
     "test_model_execution_rejects_ddl": "AssertionError",
     "test_singleton_consumers_are_isolated": "AssertionError",
     "test_5001_rows_are_complete": "AssertionError",
-    "test_revenue_without_discount_column": "AttributeError",
 }
 
 

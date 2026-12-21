@@ -5,6 +5,7 @@ import uuid
 import pandas as pd
 import streamlit as st
 from pathlib import Path
+from typing import Optional
 from dotenv import load_dotenv
 
 # Load environment variables silently
@@ -23,7 +24,8 @@ from core.db_engine import DatabaseEngine
 from core.semantic_index import SemanticValueIndex
 from core.agents.semantic_agent import set_semantic_index
 from core.agents.supervisor import OrchestratorSupervisor
-from core.tools.artifact_store import ArtifactStore
+from core.tools.artifact_store import ArtifactStore, describe_result_completeness
+from core.upload_service import UploadRejected, decide_upload
 
 # --- 1. Streamlit Configuration
 st.set_page_config(
@@ -168,26 +170,50 @@ def init_session():
 
 init_session()
 
-def load_dataset(df: pd.DataFrame, table_name: str, display_name: str):
-    """Registers dataset in DuckDB and compiles local FAISS semantic index."""
-    meta = st.session_state.db_engine.register_dataframe(df, table_name)
+def load_dataset(df: pd.DataFrame, table_name: str, display_name: str,
+                fingerprint: Optional[str] = None):
+    """Publishes a dataset atomically.
+
+    The table, the semantic index and the metadata are staged first, and they
+    are published only when every step succeeded. A failure leaves the
+    previously active dataset, its rows, its fingerprint, its semantic index
+    and its metadata exactly as they were, and removes only the artifacts of
+    the new upload.
+    """
+    engine = st.session_state.db_engine
+    staging_name = f"{table_name}__staging_{uuid.uuid4().hex[:8]}"
+    try:
+        meta = engine.register_dataframe(df, staging_name, persist_metadata=False)
+
+        # Build Semantic Index before anything is published.
+        sem_index = SemanticValueIndex()
+        sem_index.build_index_from_dataframe(df, table_name)
+
+        engine.publish_staged_table(staging_name, table_name, display_name, meta)
+    except Exception:
+        engine.discard_staged_table(staging_name)
+        raise
+
     st.session_state.table_metadata[table_name] = meta
     st.session_state.active_table = table_name
     st.session_state.active_dataset_name = display_name
-    
-    # Build Semantic Index
-    sem_index = SemanticValueIndex()
-    sem_index.build_index_from_dataframe(df, table_name)
     st.session_state.semantic_index = sem_index
     set_semantic_index(sem_index)
+    if fingerprint is not None:
+        st.session_state["dataset_fingerprint"] = fingerprint
     logger.info(f"Loaded dataset '{display_name}' as table '{table_name}'.")
 
 # Auto-load built-in benchmark dataset on startup
 if not st.session_state.active_table:
     benchmark_path = Path("data/retail_sales_sample.csv")
     if benchmark_path.exists():
-        df_bench = pd.read_csv(benchmark_path)
-        load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+        try:
+            df_bench = pd.read_csv(benchmark_path)
+            load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+        except Exception as bootstrap_error:
+            # A catalog or index failure must not stop the interface from
+            # starting. The user can still load a dataset from the sidebar.
+            logger.warning(f"The built-in benchmark could not be loaded: {bootstrap_error}")
 
 # --- 4. Clean Stakeholder Sidebar
 with st.sidebar:
@@ -201,9 +227,19 @@ with st.sidebar:
     
     if dataset_option == "📦 Built-in Retail Benchmark":
         if st.session_state.active_table != "retail_sales":
-            df_bench = pd.read_csv("data/retail_sales_sample.csv")
-            load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
-            st.rerun()
+            try:
+                df_bench = pd.read_csv("data/retail_sales_sample.csv")
+                load_dataset(df_bench, "retail_sales", "Retail & E-Commerce Benchmark")
+            except Exception as benchmark_error:
+                # The interface stays usable: the failure is reported and the
+                # session keeps whatever dataset it had.
+                logger.warning(f"The built-in benchmark could not be loaded: {benchmark_error}")
+                st.error("The built-in benchmark could not be loaded. Upload a file instead.")
+            else:
+                # The fingerprint describes the active dataset; the built-in
+                # benchmark is not an uploaded file.
+                st.session_state["dataset_fingerprint"] = None
+                st.rerun()
     else:
         uploaded_file = st.file_uploader(
             "Upload Excel or CSV file",
@@ -211,19 +247,33 @@ with st.sidebar:
             help="Maximum file size: 15 MB"
         )
         if uploaded_file is not None:
-            max_size_bytes = 15 * 1024 * 1024
-            if uploaded_file.size > max_size_bytes:
-                st.error(f"⚠️ File exceeds the 15 MB limit ({uploaded_file.size / (1024 * 1024):.1f} MB uploaded). Please upload a smaller file.")
+            uploaded_bytes = uploaded_file.getvalue()
+            try:
+                decision = decide_upload(
+                    uploaded_file.name,
+                    uploaded_bytes,
+                    st.session_state.get("dataset_fingerprint"),
+                )
+            except UploadRejected as rejection:
+                st.error(rejection.message)
             else:
-                clean_tbl = "t_" + re.sub(r"[^a-z0-9]", "_", uploaded_file.name.lower().split(".")[0])[:25]
-                if st.session_state.active_table != clean_tbl:
-                    with st.spinner(f"Ingesting `{uploaded_file.name}`..."):
-                        if uploaded_file.name.endswith(".csv"):
-                            df_custom = pd.read_csv(uploaded_file)
+                if decision.action == "skip_unchanged":
+                    st.info("This file is already loaded (identical content). Nothing was reprocessed.")
+                else:
+                    with st.spinner(f"Ingesting {decision.display_name}..."):
+                        try:
+                            load_dataset(
+                                decision.frame,
+                                decision.table_name,
+                                decision.display_name,
+                                fingerprint=decision.fingerprint,
+                            )
+                        except Exception:
+                            # The staged upload was already discarded; the
+                            # dataset that was active before is untouched.
+                            st.error("The file could not be registered as an analysis dataset. Check the file contents and upload it again.")
                         else:
-                            df_custom = pd.read_excel(uploaded_file)
-                        load_dataset(df_custom, clean_tbl, uploaded_file.name)
-                        st.rerun()
+                            st.rerun()
 
     # Active Dataset Overview Card
     if st.session_state.active_table:
@@ -481,6 +531,14 @@ if query_to_run:
                     use_container_width=True
                 )
                 
+        # Result completeness: never present a truncated row set as a complete answer.
+        # The metadata of the displayed rows is used, not the metadata of the last
+        # tool call, so a later statistics call cannot mask a truncated result.
+        result_meta = ArtifactStore.get_instance().displayed_result_meta() or {}
+        completeness_warning = describe_result_completeness(result_meta)
+        if completeness_warning:
+            st.warning(completeness_warning)
+
         # Persist query execution history to SQLite metadata store
         try:
             SQLiteMetadataStore.get_instance().log_query_execution(
@@ -489,7 +547,10 @@ if query_to_run:
                 executed_sql=result.get("sql"),
                 status="success" if not result.get("error") else "error",
                 row_count=len(df_res) if df_res is not None else 0,
-                duration_ms=duration_ms
+                duration_ms=duration_ms,
+                returned_rows=result_meta.get("returned_rows"),
+                total_rows=result_meta.get("total_rows"),
+                truncated=bool(result_meta.get("truncated")),
             )
         except Exception as sqle:
             logger.debug(f"SQLite log notice: {sqle}")

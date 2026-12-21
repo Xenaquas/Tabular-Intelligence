@@ -33,6 +33,7 @@ def main():
             "core.agents.semantic_agent", "core.agents.sql_agent", "core.agents.stats_agent",
             "core.agents.supervisor", "core.tools.artifact_store", "core.tools.profiling_tools",
             "core.tools.sql_tools", "core.tools.stats_tools", "core.tools.viz_tools",
+            "core.upload_service",
             "test_verification", "test_bedrock_integration", "demo_live_swarm",
         ]
         for name in modules:

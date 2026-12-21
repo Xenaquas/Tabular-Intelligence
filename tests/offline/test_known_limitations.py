@@ -27,6 +27,5 @@ def test_5001_rows_are_complete(engine):
     assert len(result) == 5001
 
 
-@pytest.mark.xfail(strict=True, raises=AttributeError, reason="Missing discount ingestion repair deferred to Phase 0C")
-def test_revenue_without_discount_column(engine):
-    engine.register_dataframe(pd.DataFrame({"quantity": [2], "unit_price": [10.]}), "no_discount")
+# The missing-discount ingestion defect was repaired in TI-05; its regression
+# test now lives in tests/offline/test_ingestion.py.
