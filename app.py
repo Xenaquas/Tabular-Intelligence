@@ -522,7 +522,7 @@ if query_to_run:
             limit_note = f" (retrieval limit {row_limit:,})" if row_limit else ""
             st.warning(
                 f"Partial result set: {returned_rows:,} of {total_rows:,} rows were returned{limit_note}."
-                " Aggregate values are computed over the complete table, but the rows shown here are incomplete."
+                " The values produced by the query were not altered, but the rows shown here are incomplete."
             )
 
         # Persist query execution history to SQLite metadata store

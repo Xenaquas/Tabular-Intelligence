@@ -62,7 +62,7 @@ def execute_duckdb_sql(query: str) -> str:
             summary_msg = (
                 f"✅ Query Executed Successfully ({result.returned_rows:,} of {result.total_rows:,} rows returned"
                 f" — retrieval limit {result.row_limit:,}; the returned row set is INCOMPLETE."
-                f" Aggregate values are computed over the complete table.)\n\n{preview_md}"
+                f" The values produced by the query itself were not altered by the retrieval limit.)\n\n{preview_md}"
             )
             summary_msg += (
                 f"\n\n*(Showing the first {preview_limit} of {result.returned_rows:,} returned rows."
