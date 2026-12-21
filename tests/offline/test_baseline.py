@@ -1,6 +1,8 @@
 """Runtime, imports, and test-entry-point contracts without service calls."""
 
-import importlib
+import os
+import subprocess
+import sys
 import socket
 import tomllib
 from pathlib import Path
@@ -45,6 +47,27 @@ def test_local_dotenv_loading_is_disabled(tmp_path, monkeypatch):
     assert "TABULAR_BASELINE_DOTENV_SENTINEL" not in os.environ
 
 
+def _guarded_import(name, extra_path=None):
+    root = Path(__file__).resolve().parents[2]
+    code = """
+import importlib, sys
+import boto3, requests, pytest_socket
+pytest_socket.disable_socket()
+def forbidden(*args, **kwargs):
+    raise RuntimeError('IMPORT_GUARD_FORBIDDEN_CLIENT')
+boto3.client = forbidden
+boto3.Session.client = forbidden
+requests.sessions.Session.request = forbidden
+if sys.argv[2]:
+    sys.path.insert(0, sys.argv[2])
+importlib.import_module(sys.argv[1])
+"""
+    env = os.environ.copy()
+    env.update(PYTHON_DOTENV_DISABLED="1", AWS_EC2_METADATA_DISABLED="true")
+    return subprocess.run([sys.executable, "-c", code, name, str(extra_path or "")],
+                          cwd=root, env=env, capture_output=True, text=True, timeout=60)
+
+
 @pytest.mark.parametrize("name", [
     "config", "core.db_engine", "core.metadata_store", "core.semantic_index",
     "core.nomic_embeddings", "core.output_schemas", "core.agents.llm_factory",
@@ -54,17 +77,17 @@ def test_local_dotenv_loading_is_disabled(tmp_path, monkeypatch):
     "core.tools.viz_tools", "test_verification", "test_bedrock_integration",
     "demo_live_swarm",
 ])
-def test_active_imports_do_not_construct_clients(name, monkeypatch):
-    import boto3
-    import requests
+def test_active_imports_do_not_construct_clients(name):
+    result = _guarded_import(name)
+    assert result.returncode == 0, result.stdout + result.stderr
 
-    def forbidden(*args, **kwargs):
-        pytest.fail("Import attempted service client construction or HTTP request")
 
-    monkeypatch.setattr(boto3, "client", forbidden)
-    monkeypatch.setattr(boto3.Session, "client", forbidden)
-    monkeypatch.setattr(requests.sessions.Session, "request", forbidden)
-    importlib.import_module(name)
+def test_import_guard_detects_client_construction(tmp_path):
+    (tmp_path / "synthetic_bad_import.py").write_text(
+        "import boto3\nboto3.client('synthetic')\n", encoding="utf-8")
+    result = _guarded_import("synthetic_bad_import", tmp_path)
+    assert result.returncode != 0
+    assert "IMPORT_GUARD_FORBIDDEN_CLIENT" in result.stderr
 
 
 def test_real_sdk_and_optional_capabilities_import():
