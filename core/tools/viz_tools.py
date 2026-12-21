@@ -84,6 +84,20 @@ def generate_plotly_chart(
             chart_result = engine.execute_sql_detailed(f"SELECT * FROM {table_name} LIMIT 2000")
             df, err = chart_result.frame, chart_result.error
             result_meta = chart_result.as_metadata()
+            if err is None and df is not None and not df.empty:
+                # The sample limit is a chart limit, not the query's own limit.
+                # The real table size is measured so the chart never claims to
+                # show a complete table when it shows a sample.
+                count_result = engine.execute_sql_detailed(f"SELECT COUNT(*) AS row_total FROM {table_name}")
+                if count_result.error is None and count_result.frame is not None:
+                    table_rows = int(count_result.frame.iloc[0]["row_total"])
+                    result_meta = {
+                        "returned_rows": result_meta["returned_rows"],
+                        "total_rows": table_rows,
+                        "truncated": table_rows > result_meta["returned_rows"],
+                        "row_limit": result_meta["row_limit"],
+                        "is_complete": table_rows <= result_meta["returned_rows"],
+                    }
             if err or df is None or df.empty:
                 last_df = store.get_all().get("last_dataframe")
                 if last_df is not None and not last_df.empty:

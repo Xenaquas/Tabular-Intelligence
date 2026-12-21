@@ -513,8 +513,10 @@ if query_to_run:
                     use_container_width=True
                 )
                 
-        # Result completeness: never present a truncated row set as a complete answer
-        result_meta = ArtifactStore.get_instance().get_all().get("last_result_meta") or {}
+        # Result completeness: never present a truncated row set as a complete answer.
+        # The metadata of the displayed rows is used, not the metadata of the last
+        # tool call, so a later statistics call cannot mask a truncated result.
+        result_meta = ArtifactStore.get_instance().displayed_result_meta() or {}
         if result_meta.get("truncated"):
             returned_rows = result_meta.get("returned_rows", 0)
             total_rows = result_meta.get("total_rows")

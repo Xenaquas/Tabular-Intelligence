@@ -13,6 +13,7 @@ from core.metadata_store import SQLiteMetadataStore
 from core.tools.artifact_store import ArtifactStore
 from core.tools.sql_tools import execute_duckdb_sql
 from core.tools.stats_tools import calculate_distribution_stats
+from core.tools.viz_tools import generate_plotly_chart
 
 
 def test_large_result_reports_truncation(engine):
@@ -110,4 +111,23 @@ def test_audit_log_upgrades_an_existing_database(tmp_path):
     connection.close()
     assert row["user_prompt"] == "question"
     assert row["total_rows"] is None
+
+
+def test_statistics_do_not_mask_a_truncated_result(engine):
+    """A statistics call after the SQL query must not hide the truncation."""
+    engine.register_dataframe(pd.DataFrame({"x": range(5001)}), "large_fixture")
+    execute_duckdb_sql("SELECT * FROM large_fixture")
+    calculate_distribution_stats("large_fixture", "x")
+    store = ArtifactStore.get_instance()
+    assert store.get_all()["last_dataframe_meta"]["truncated"] is True
+    assert store.displayed_result_meta()["truncated"] is True
+    assert store.get_all()["last_result_meta"]["truncated"] is False
+
+
+def test_chart_built_from_a_sample_reports_the_real_table_size(engine):
+    """A chart that shows a sample must not claim to show the whole table."""
+    engine.register_dataframe(pd.DataFrame({"x": range(5001), "y": range(5001)}), "large_fixture")
+    message = generate_plotly_chart("line", "synthetic sample", "large_fixture", "x", "y")
+    assert "INCOMPLETE" in message
+    assert "5,001" in message
 

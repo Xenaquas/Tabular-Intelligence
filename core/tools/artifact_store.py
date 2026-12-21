@@ -47,6 +47,7 @@ class ArtifactStore:
             "last_chart_type": None,
             "last_chart_title": None,
             "last_result_meta": None,
+            "last_dataframe_meta": None,
             "agent_trace": [],
             "error": None
         }
@@ -87,6 +88,7 @@ class ArtifactStore:
                 "last_chart_type": None,
                 "last_chart_title": None,
                 "last_result_meta": None,
+                "last_dataframe_meta": None,
                 "agent_trace": [],
                 "error": None
             }
@@ -121,6 +123,8 @@ class ArtifactStore:
                 self._data["last_dataframe"] = result_df
             if result_meta is not None:
                 self._data["last_result_meta"] = dict(result_meta)
+                # The metadata belongs to the dataframe that is displayed.
+                self._data["last_dataframe_meta"] = dict(result_meta)
 
     def set_result_meta(self, result_meta: Optional[Dict[str, Any]] = None):
         """Records how complete the most recent result set was.
@@ -130,6 +134,20 @@ class ArtifactStore:
         """
         with self._store_lock:
             self._data["last_result_meta"] = dict(result_meta) if result_meta is not None else None
+
+    def displayed_result_meta(self) -> Optional[Dict[str, Any]]:
+        """Returns the completeness metadata of the rows the user actually sees.
+
+        The metadata of the displayed dataframe is preferred over the metadata
+        of the most recent tool call: a statistics call that runs after the SQL
+        query must not make a truncated row set look complete.
+        """
+        with self._store_lock:
+            dataframe_meta = self._data.get("last_dataframe_meta")
+            if dataframe_meta:
+                return dict(dataframe_meta)
+            result_meta = self._data.get("last_result_meta")
+            return dict(result_meta) if result_meta else None
 
     def set_chart(self, chart_spec: Any, chart_type: str, title: str):
         """Stores the last generated Plotly chart figure or JSON spec."""

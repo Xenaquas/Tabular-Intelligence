@@ -76,6 +76,16 @@ def table_name_for(filename: str) -> str:
     return f"t_{slug}"
 
 
+def _safe_extension(extension: str) -> str:
+    """Reduces a file extension to characters that cannot alter a message.
+
+    The extension comes from a user supplied file name, so it is never
+    interpolated into a message without this filter.
+    """
+    cleaned = "".join(character for character in extension if character.isalnum() or character in "._-")
+    return cleaned[:16] or "unknown"
+
+
 def validate_upload(filename: str, data: bytes) -> None:
     """Rejects unsupported, empty, or oversized uploads before any parsing."""
     extension = extension_of(filename)
@@ -83,7 +93,7 @@ def validate_upload(filename: str, data: bytes) -> None:
         supported = ", ".join(SUPPORTED_EXTENSIONS)
         raise UploadRejected(
             "unsupported_type",
-            f"Unsupported file type '{extension or 'unknown'}'. Upload a {supported} file.",
+            f"Unsupported file type '{_safe_extension(extension)}'. Upload a {supported} file.",
         )
     if not data:
         raise UploadRejected(

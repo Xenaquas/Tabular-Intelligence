@@ -228,3 +228,15 @@ importlib.import_module("core.upload_service")
         [sys.executable, "-c", code], cwd=root, env=environment,
         capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stdout + result.stderr
+
+def test_rejection_message_does_not_leak_markup_through_the_extension():
+    """A crafted file name must not inject markup into the rejection message."""
+    hostile = "report.png]\n\n# Injected heading\n[link](evil"
+    with pytest.raises(UploadRejected) as error:
+        decide_upload(hostile, b"payload", None)
+    message = error.value.message
+    assert "<" not in message
+    assert "]" not in message
+    assert "\n" not in message
+    assert "#" not in message
+    assert "[link]" not in message

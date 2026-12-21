@@ -59,11 +59,15 @@ signature and behaviour for existing callers.
 - The SQL tool states "5,000 of 5,001 rows returned ... the returned row set is
   INCOMPLETE" and notes that aggregate values are computed over the complete
   table.
-- The artifact store carries the same metadata for the interface and the audit
-  log.
+- The artifact store keeps the metadata of the displayed rows separate from the
+  metadata of the last tool call, so a statistics call that runs after the SQL
+  query cannot make a truncated row set look complete. The interface and the
+  audit log read the metadata of the rows they actually show.
 - The statistics tools fetch the complete column, so a correlation or a
   distribution is never computed from a truncated preview.
-- The chart tool reports when the chart was built from a partial row set.
+- The chart tool reports when the chart was built from a partial row set. When it
+  falls back to its 2,000-row sample, it measures the real table size first, so a
+  sample is never presented as a complete table.
 - The interface shows a warning whenever the last result was incomplete.
 - `query_history` records `returned_rows`, `total_rows` and `result_truncated`.
   The migration is additive: existing databases keep their rows and columns.
@@ -87,12 +91,12 @@ Linux, Python 3.12.16, dependencies installed from the committed `uv.lock`.
 
 | Command | Result | Exit |
 |---|---|---|
-| `pytest -q` on this branch | 90 passed, 2 skipped, 3 xfailed | 0 |
+| `pytest -q` on this branch | 93 passed, 2 skipped, 3 xfailed | 0 |
 | `pytest -q` on base `3d9e188` | 47 passed, 2 skipped, 4 xfailed | 0 |
 | `pytest --runxfail tests/offline/test_known_limitations.py` | 3 failed | 1 |
 | `python scripts/check_baseline.py` | 42 sources compiled, 41 modules imported, sockets blocked | 0 |
 
-New coverage: 24 upload-service tests, 10 completeness tests, 2 ingestion
+New coverage: 25 upload-service tests, 12 completeness tests, 2 ingestion
 regressions and 7 Streamlit AppTest upload tests.
 
 The AppTest file lifts the socket guard for the duration of the test because
@@ -105,8 +109,11 @@ is reachable from those tests.
 - No real `.xls` fixture: `xlrd` is import-checked and the friendly "install
   xlrd" path is tested, but no real legacy workbook is parsed here. `xlwt` is
   not a dependency and the lock file was not changed.
-- Header normalization is unchanged: the semantic index still sees the original
-  column names while DuckDB uses cleaned ones. That mismatch stays open.
+- The content fingerprint describes the **active** dataset, not a per-file
+  registry: uploading a file whose bytes differ from the active dataset always loads
+  it, and only identical bytes for the active dataset are skipped. Two different
+  files that share a stem (`q1.csv` and `q1.xlsx`) share one table name, which is
+  the pre-existing naming convention of the application.
 - The retrieval limit itself is unchanged. Results above 5,000 rows are still
   truncated for row-level evidence; only the reporting is now honest.
 - SQL policy, session isolation and Oracle work are untouched.
